@@ -1,0 +1,1166 @@
+=======================================================================
+ SG SUPPLIER INBOUND LOAD  -  BUILD GUIDE
+ What to create, where, and the code to type
+=======================================================================
+
+ OVERVIEW
+ --------
+ - The legacy system drops one XML file per supplier.
+ - Your AE reads the file, stores it in SG_IMP_VNDR_STG, loads it into
+   the message SG_CORE_VND and calls SG_LoadSupplier.
+ - SG_LoadSupplier (in work record SG_CORE_WRK) loads the supplier
+   through CI VNDR_ID and returns True (loaded) or False (errors).
+ - The file is a full snapshot. No audit actions. The code decides:
+     supplier not in PS_VENDOR -> add, else update
+     row found with ItemByKeys -> update it
+     row not found             -> add a new row
+     same EFFDT                -> correction of that row
+     new EFFDT                 -> new row from that date
+ - Nothing is deleted.
+ - Results: LOAD_STATUS (DONE / ERR), ERROR_DTL (first error, 100
+   chars), DESCRLONG (full log), and the AE message log.
+
+ Order of the steps matters: PeopleCode functions must be written
+ ABOVE the code that calls them. Type the code in the order given.
+ Save after every few functions: App Designer compiles on save and
+ shows the line of any typing error.
+
+
+=======================================================================
+ STEP 1  WORK RECORD  (already created)
+=======================================================================
+ Record SG_CORE_WRK, field VENDOR_ID.
+ Check: Record Type = Derived/Work. Save.
+
+
+=======================================================================
+ STEP 2  STAGING RECORD: ADD THE FULL LOG FIELD
+=======================================================================
+ Open SG_IMP_VNDR_STG, insert field DESCRLONG (delivered long
+ character field). Save, then Build > Current Project (Alter Tables)
+ so the column exists in the database.
+ Fields used by the code: PROCESS_INSTANCE, FTPID, FILENAME, RULE_ID,
+ LOAD_STATUS, DTTM_STAMP, FILEDATA, ERROR_DTL, DESCRLONG.
+
+
+=======================================================================
+ STEP 3  LOADER CODE
+ Where: SG_CORE_WRK, field VENDOR_ID, event FieldFormula
+ Type parts 3A to 3D in this order, one below the other.
+=======================================================================
+
+-----------------------------------------------------------------------
+ 3A  GLOBAL VARIABLES (very top)
+-----------------------------------------------------------------------
+
+/* Shared by all functions below and by the AE step */
+Global string &SG_FULLLOG;   /* full log text, goes to DESCRLONG */
+Global string &SG_FIRSTERR;  /* first error line, goes to ERROR_DTL */
+Global string &SG_MSGNM;     /* message name, for PSMSGFLDOVR check */
+Global string &SG_SETID;     /* supplier being loaded */
+Global string &SG_VID;
+Global number &SG_VERR;      /* number of errors found */
+Global boolean &SG_VNEW;     /* True = supplier is being added */
+
+
+-----------------------------------------------------------------------
+ 3B  HELPER FUNCTIONS
+-----------------------------------------------------------------------
+
+/*---------------------------------------------------------------------
+ InList: True if &item is one of the comma separated values in &list.
+ Used for the skip lists.
+---------------------------------------------------------------------*/
+Function InList(&item As string, &list As string) Returns boolean
+   Return (Find("," | &item | ",", "," | &list | ",") > 0);
+End-Function;
+
+/*---------------------------------------------------------------------
+ LogLine: writes one line to the full log and to the AE message log.
+ &type: E = error (supplier will not be saved), W = warning,
+        I = information. Errors are counted in &SG_VERR.
+ &ctx : where it happened, e.g. FRSHR/TESTVND01>LOC MAIN>BANK 1
+---------------------------------------------------------------------*/
+Function LogLine(&type As string, &ctx As string, &text As string)
+   Local string &line;
+   &line = &type | " " | &ctx | " | " | &text;
+   &SG_FULLLOG = &SG_FULLLOG | &line | Char(10);
+   MessageBox(0, "", 0, 0, Substring(&line, 1, 250));
+   If &type = "E" Then
+      &SG_VERR = &SG_VERR + 1;
+      If &SG_FIRSTERR = "" Then
+         &SG_FIRSTERR = &line;
+      End-If;
+   End-If;
+End-Function;
+
+/*---------------------------------------------------------------------
+ GrabCIMessages: copies the CI messages (PSMessages) into the log and
+ clears them. Replaces delivered errorHandler(), but without Exit(1),
+ so we keep going and collect every error. Message Type 1 = error.
+---------------------------------------------------------------------*/
+Function GrabCIMessages(&ctx As string)
+   Local ApiObject &msgColl, &psMsg;
+   Local integer &i;
+   Local string &type;
+   &msgColl = %Session.PSMessages;
+   For &i = 1 To &msgColl.Count
+      &psMsg = &msgColl.Item(&i);
+      &type = "W";
+      If &psMsg.Type = 1 Then
+         &type = "E";
+      End-If;
+      LogLine(&type, &ctx, "(" | &psMsg.MessageSetNumber | "," | &psMsg.MessageNumber | ") " | &psMsg.Text);
+   End-For;
+   &msgColl.DeleteAll();
+End-Function;
+
+/*---------------------------------------------------------------------
+ IsPublished: same as delivered IsFieldPublished. A field flagged
+ DONOTPUBLISH for this message in PSMSGFLDOVR is not loaded.
+---------------------------------------------------------------------*/
+Function IsPublished(&recName As string, &fieldName As string) Returns boolean
+   Local number &dnp;
+   &dnp = 0;
+   SQLExec("SELECT DONOTPUBLISH FROM PSMSGFLDOVR WHERE MSGNAME = :1 AND APMSGVER = 'VERSION_1' AND RECNAME = :2 AND FIELDNAME = :3", &SG_MSGNM, &recName, &fieldName, &dnp);
+   Return (&dnp <> 1);
+End-Function;
+
+/*---------------------------------------------------------------------
+ SetOneField: copies one message field to the CI row.
+ As delivered: an empty Y/N field is sent as N. Any other empty field
+ is not touched (component default on add, no change on update).
+---------------------------------------------------------------------*/
+Function SetOneField(&ciRow As ApiObject, &msgFld As Field, &recName As string, &ctx As string)
+   Local any &val;
+   If Not IsPublished(&recName, &msgFld.Name) Then
+      Return;
+   End-If;
+   &val = &msgFld.Value;
+   If None(&val) And
+         &msgFld.IsYesNo Then
+      &val = "N";
+   End-If;
+   If None(&val) Then
+      Return;
+   End-If;
+   try
+      &ciRow.SetPropertyByName(&msgFld.Name, &val);
+   catch Exception &ex
+      LogLine("E", &ctx | "." | &msgFld.Name, &ex.ToString());
+   end-try;
+   If %Session.PSMessages.Count > 0 Then
+      GrabCIMessages(&ctx | "." | &msgFld.Name);
+   End-If;
+End-Function;
+
+/*---------------------------------------------------------------------
+ SetAllFields: copies every field of a message record to the CI row,
+ in record order, except:
+ - the standard list (SETID, VENDOR_ID, audit fields)
+ - &skipList: keys, parent keys, fields set earlier, read-only fields
+---------------------------------------------------------------------*/
+Function SetAllFields(&ciRow As ApiObject, &msgRec As Record, &skipList As string, &ctx As string)
+   Local integer &f;
+   Local Field &msgFld;
+   Local string &skip;
+   &skip = "SETID,VENDOR_ID,CREATED_DTTM,CREATED_BY_USER,LAST_MODIFIED_DATE,LASTUPDDTTM,LASTUPDOPRID," | &skipList;
+   For &f = 1 To &msgRec.FieldCount
+      &msgFld = &msgRec.GetField(&f);
+      If Not InList(&msgFld.Name, &skip) Then
+         SetOneField(&ciRow, &msgFld, &msgRec.Name, &ctx);
+      End-If;
+   End-For;
+End-Function;
+
+/*---------------------------------------------------------------------
+ RowKeysBlank: True when all listed key properties of a CI row are
+ empty (the blank row the CI creates in an empty collection).
+---------------------------------------------------------------------*/
+Function RowKeysBlank(&ciRow As ApiObject, &keyList As string) Returns boolean
+   Local array of string &keys;
+   Local integer &k;
+   &keys = Split(&keyList, ",");
+   For &k = 1 To &keys.Len
+      If All(&ciRow.GetPropertyByName(&keys [&k])) Then
+         Return False;
+      End-If;
+   End-For;
+   Return True;
+End-Function;
+
+/*---------------------------------------------------------------------
+ GetNewRow: gives the CI row to use for a new row.
+ Reuses row 1 only when it is really blank: the parent is new and
+ this is the first new row (&reuse = True), or its keys are empty.
+ Otherwise inserts a new row (as delivered: InsertItem(1)). On an
+ effective dated collection the new row is a copy of the current row.
+---------------------------------------------------------------------*/
+Function GetNewRow(&ciColl As ApiObject, &keyList As string, &reuse As boolean) Returns ApiObject
+   If &ciColl.Count = 1 Then
+      If &reuse Or
+            RowKeysBlank(&ciColl.Item(1), &keyList) Then
+         Return &ciColl.Item(1);
+      End-If;
+   End-If;
+   Return &ciColl.InsertItem(1);
+End-Function;
+
+/*---------------------------------------------------------------------
+ SetKey: sets one key on a new CI row. If PeopleSoft assigns its own
+ value (for example a sequence number), a warning shows it: then the
+ number sent by the legacy system was not kept.
+---------------------------------------------------------------------*/
+Function SetKey(&ciRow As ApiObject, &keyName As string, &keyValue As any, &ctx As string)
+   &ciRow.SetPropertyByName(&keyName, &keyValue);
+   If %Session.PSMessages.Count > 0 Then
+      GrabCIMessages(&ctx);
+   End-If;
+   If &ciRow.GetPropertyByName(&keyName) <> &keyValue Then
+      LogLine("W", &ctx, &keyName | " assigned as " | String(&ciRow.GetPropertyByName(&keyName)) | ", file had " | String(&keyValue));
+   End-If;
+End-Function;
+
+/*---------------------------------------------------------------------
+ NotFound: ItemByKeys returns Null when the row does not exist. For
+ us that is normal (it is a new row), so any message ItemByKeys may
+ have left is removed.
+---------------------------------------------------------------------*/
+Function NotFound(&ciRow As ApiObject) Returns boolean
+   If &ciRow = Null Then
+      %Session.PSMessages.DeleteAll();
+      Return True;
+   End-If;
+   Return False;
+End-Function;
+
+/*---------------------------------------------------------------------
+ CleanCopiedPhones: delivered "clean up rows inserted from previously
+ processed effdt". Under a new address or contact EFFDT row the CI
+ copies the phones. Delete them until only the blank row is left;
+ then the phones in the file are added.
+---------------------------------------------------------------------*/
+Function CleanCopiedPhones(&ciColl As ApiObject, &ctx As string)
+   Local boolean &done;
+   &done = False;
+   Repeat
+      If &ciColl.Count >= 1 And
+            All(&ciColl.Item(1).PHONE_TYPE) Then
+         If Not &ciColl.DeleteItem(1) Then
+            GrabCIMessages(&ctx);
+            &done = True;
+         End-If;
+      Else
+         &done = True;
+      End-If;
+   Until &done;
+End-Function;
+
+
+-----------------------------------------------------------------------
+ 3C  COLLECTION FUNCTIONS
+ Children first, parents after (a function must exist above the one
+ that calls it). Every function has the same pattern:
+   1. get the message rows and the CI collection
+   2. per message row with a key value:
+      find the CI row with ItemByKeys
+      not found -> GetNewRow + SetKey (new row)
+   3. set the fields (special fields first, then SetAllFields)
+   4. call the child functions
+ Parameters:
+   &msgParent : message row of the parent
+   &ciParent  : CI row of the parent (or the CI itself for VENDOR)
+   &parentNew : True if the parent row was added/copied in this run
+   &ctx       : location text for the log
+-----------------------------------------------------------------------
+
+/*=== ADDRESSES ======================================================*/
+
+/* VENDOR_ADDR_PHN (key PHONE_TYPE), child of VENDOR_ADDR */
+Function ProcessAddressPhones(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_ADDR_PHN);
+   &ciColl = &ciParent.VENDOR_ADDR_PHN;
+   &reuse = &parentNew;
+   If &parentNew Then
+      CleanCopiedPhones(&ciColl, &ctx);
+   End-If;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&i).VENDOR_ADDR_PHN;
+      If All(&msgRec.PHONE_TYPE.Value) Then
+         &rowCtx = &ctx | ">PHONE " | &msgRec.PHONE_TYPE.Value;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.PHONE_TYPE.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "PHONE_TYPE", &reuse);
+            SetKey(&ciRow, "PHONE_TYPE", &msgRec.PHONE_TYPE.Value, &rowCtx);
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "ADDRESS_SEQ_NUM,EFFDT,PHONE_TYPE", &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VENDOR_ADDR (key EFFDT), child of VNDR_ADDR_SCROL.
+   Same EFFDT = correction, new EFFDT = new row from that date.
+   COUNTRY first: its FieldChange resets STATE and other fields. */
+Function ProcessAddressEffdt(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Row &msgRow;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse, &rowNew;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_ADDR);
+   &ciColl = &ciParent.VENDOR_ADDR;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRow = &msgRs.GetRow(&i);
+      &msgRec = &msgRow.VENDOR_ADDR;
+      If All(&msgRec.EFFDT.Value) Then
+         &rowCtx = &ctx | ">EFFDT " | &msgRec.EFFDT.Value;
+         &rowNew = False;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.EFFDT.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "EFFDT", &reuse);
+            SetKey(&ciRow, "EFFDT", &msgRec.EFFDT.Value, &rowCtx);
+            &rowNew = True;
+         End-If;
+         &reuse = False;
+         SetOneField(&ciRow, &msgRec.COUNTRY, "VENDOR_ADDR", &rowCtx);
+         SetAllFields(&ciRow, &msgRec, "ADDRESS_SEQ_NUM,EFFDT,COUNTRY", &rowCtx);
+         ProcessAddressPhones(&msgRow, &ciRow, &rowNew, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_ADDR_SCROL (key ADDRESS_SEQ_NUM), child of VENDOR */
+Function ProcessAddresses(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Row &msgRow;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse, &rowNew;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_ADDR_SCROL);
+   &ciColl = &ciParent.VNDR_ADDR_SCROL;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRow = &msgRs.GetRow(&i);
+      &msgRec = &msgRow.VNDR_ADDR_SCROL;
+      If All(&msgRec.ADDRESS_SEQ_NUM.Value) Then
+         &rowCtx = &ctx | ">ADDRESS " | &msgRec.ADDRESS_SEQ_NUM.Value;
+         &rowNew = False;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.ADDRESS_SEQ_NUM.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "ADDRESS_SEQ_NUM", &reuse);
+            SetKey(&ciRow, "ADDRESS_SEQ_NUM", &msgRec.ADDRESS_SEQ_NUM.Value, &rowCtx);
+            &rowNew = True;
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "ADDRESS_SEQ_NUM", &rowCtx);
+         ProcessAddressEffdt(&msgRow, &ciRow, &rowNew, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+
+/*=== CONTACTS =======================================================*/
+
+/* VNDR_CNTCT_PHN (key PHONE_TYPE), child of VENDOR_CNTCT */
+Function ProcessContactPhones(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_CNTCT_PHN);
+   &ciColl = &ciParent.VNDR_CNTCT_PHN;
+   &reuse = &parentNew;
+   If &parentNew Then
+      CleanCopiedPhones(&ciColl, &ctx);
+   End-If;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&i).VNDR_CNTCT_PHN;
+      If All(&msgRec.PHONE_TYPE.Value) Then
+         &rowCtx = &ctx | ">PHONE " | &msgRec.PHONE_TYPE.Value;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.PHONE_TYPE.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "PHONE_TYPE", &reuse);
+            SetKey(&ciRow, "PHONE_TYPE", &msgRec.PHONE_TYPE.Value, &rowCtx);
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "CNTCT_SEQ_NUM,EFFDT,PHONE_TYPE", &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VENDOR_CNTCT (key EFFDT), child of VNDR_CNTCT_SCR.
+   Skipped as in delivered code (in the message but not in the CI):
+   OPRID_EXT, EXT_VIEW_ACCESS, EXT_PRIMARY_OWNER, CS_SIGNER_FLG,
+   CS_SIGN_NBR, CS_SIGN_VISIBLE */
+Function ProcessContactEffdt(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Row &msgRow;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse, &rowNew;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_CNTCT);
+   &ciColl = &ciParent.VENDOR_CNTCT;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRow = &msgRs.GetRow(&i);
+      &msgRec = &msgRow.VENDOR_CNTCT;
+      If All(&msgRec.EFFDT.Value) Then
+         &rowCtx = &ctx | ">EFFDT " | &msgRec.EFFDT.Value;
+         &rowNew = False;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.EFFDT.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "EFFDT", &reuse);
+            SetKey(&ciRow, "EFFDT", &msgRec.EFFDT.Value, &rowCtx);
+            &rowNew = True;
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "CNTCT_SEQ_NUM,EFFDT,OPRID_EXT,EXT_VIEW_ACCESS,EXT_PRIMARY_OWNER,CS_SIGNER_FLG,CS_SIGN_NBR,CS_SIGN_VISIBLE", &rowCtx);
+         ProcessContactPhones(&msgRow, &ciRow, &rowNew, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_CNTCT_SCR (key CNTCT_SEQ_NUM), child of VENDOR */
+Function ProcessContacts(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Row &msgRow;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse, &rowNew;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_CNTCT_SCR);
+   &ciColl = &ciParent.VNDR_CNTCT_SCR;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRow = &msgRs.GetRow(&i);
+      &msgRec = &msgRow.VNDR_CNTCT_SCR;
+      If All(&msgRec.CNTCT_SEQ_NUM.Value) Then
+         &rowCtx = &ctx | ">CONTACT " | &msgRec.CNTCT_SEQ_NUM.Value;
+         &rowNew = False;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.CNTCT_SEQ_NUM.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "CNTCT_SEQ_NUM", &reuse);
+            SetKey(&ciRow, "CNTCT_SEQ_NUM", &msgRec.CNTCT_SEQ_NUM.Value, &rowCtx);
+            &rowNew = True;
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "CNTCT_SEQ_NUM", &rowCtx);
+         ProcessContactEffdt(&msgRow, &ciRow, &rowNew, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+
+/*=== LOCATIONS ======================================================*/
+
+/* VENDOR_PAY, child of VENDOR_LOC. As delivered: always exactly one
+   row, so the code always works on row 1.
+   Skipped as in delivered code (read-only through the CI):
+   GFAP_EFT_BBK_REM, GFAP_EFT_BNF_CODE, APPL_CREDIT_DFLT */
+Function ProcessPayment(&msgParent As Row, &ciParent As ApiObject, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_PAY);
+   &ciColl = &ciParent.VENDOR_PAY;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&i).VENDOR_PAY;
+      If All(&msgRec.SEQ_NUM.Value) Then
+         If &ciColl.Count >= 1 Then
+            &ciRow = &ciColl.Item(1);
+            SetAllFields(&ciRow, &msgRec, "VNDR_LOC,EFFDT,SEQ_NUM,GFAP_EFT_BBK_REM,GFAP_EFT_BNF_CODE,APPL_CREDIT_DFLT", &ctx | ">PAYMENT");
+         Else
+            LogLine("E", &ctx | ">PAYMENT", "No payment row in CI");
+         End-If;
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_BANK_ACCT, child of VENDOR_LOC.
+   As delivered: ItemByKeys needs all 5 keys for this collection
+   (SETID, VENDOR_ID, VNDR_LOC, EFFDT, BANK_ACCT_SEQ_NBR).
+   COUNTRY first: bank ID validation depends on it.
+   Safety check: on an existing bank row the account number and IBAN
+   in the file must equal PeopleSoft. A different account must come
+   with a new BANK_ACCT_SEQ_NBR. (If account numbers come back masked
+   through the CI, remove the BANK_ACCOUNT_NUM check.) */
+Function ProcessBankAccounts(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &vndrLoc As string, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse, &rowNew, &rowOk;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_BANK_ACCT);
+   &ciColl = &ciParent.VNDR_BANK_ACCT;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&i).VNDR_BANK_ACCT;
+      If All(&msgRec.BANK_ACCT_SEQ_NBR.Value) Then
+         &rowCtx = &ctx | ">BANK " | &msgRec.BANK_ACCT_SEQ_NBR.Value;
+         &rowNew = False;
+         &rowOk = True;
+         &ciRow = &ciColl.ItemByKeys(&SG_SETID, &SG_VID, &vndrLoc, &ciParent.EFFDT, &msgRec.BANK_ACCT_SEQ_NBR.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "BANK_ACCT_SEQ_NBR", &reuse);
+            SetKey(&ciRow, "BANK_ACCT_SEQ_NBR", &msgRec.BANK_ACCT_SEQ_NBR.Value, &rowCtx);
+            &rowNew = True;
+         Else
+            /* safety check on an existing bank account */
+            If All(&msgRec.BANK_ACCOUNT_NUM.Value) And
+                  All(&ciRow.BANK_ACCOUNT_NUM) And
+                  &msgRec.BANK_ACCOUNT_NUM.Value <> &ciRow.BANK_ACCOUNT_NUM Then
+               LogLine("E", &rowCtx, "Account number differs from existing account. Send a new BANK_ACCT_SEQ_NBR.");
+               &rowOk = False;
+            End-If;
+            If All(&msgRec.IBAN_ID.Value) And
+                  All(&ciRow.IBAN_ID) And
+                  &msgRec.IBAN_ID.Value <> &ciRow.IBAN_ID Then
+               LogLine("E", &rowCtx, "IBAN differs from existing account. Send a new BANK_ACCT_SEQ_NBR.");
+               &rowOk = False;
+            End-If;
+         End-If;
+         &reuse = False;
+
+         If &rowOk Then
+            SetOneField(&ciRow, &msgRec.COUNTRY, "VNDR_BANK_ACCT", &rowCtx);
+            SetAllFields(&ciRow, &msgRec, "VNDR_LOC,EFFDT,BANK_ACCT_SEQ_NBR,COUNTRY", &rowCtx);
+            If &rowNew And
+                  Not &SG_VNEW Then
+               LogLine("W", &rowCtx, "New bank account on existing supplier, review before payment");
+            End-If;
+         End-If;
+      End-If;
+   End-For;
+End-Function;
+
+/* VENDOR_WTHD (key WTHD_ENTITY), child of VENDOR_LOC */
+Function ProcessWithholding(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_WTHD);
+   &ciColl = &ciParent.VENDOR_WTHD;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&i).VENDOR_WTHD;
+      If All(&msgRec.WTHD_ENTITY.Value) Then
+         &rowCtx = &ctx | ">WTHD " | &msgRec.WTHD_ENTITY.Value;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.WTHD_ENTITY.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "WTHD_ENTITY", &reuse);
+            SetKey(&ciRow, "WTHD_ENTITY", &msgRec.WTHD_ENTITY.Value, &rowCtx);
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "VNDR_LOC,EFFDT,WTHD_ENTITY", &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VENDOR_WTHD_JUR (keys WTHD_ENTITY, WTHD_TYPE, WTHD_JUR_CD,
+   DEFAULT_CLASS), child of VENDOR_LOC (same level as VENDOR_WTHD) */
+Function ProcessWithholdingJur(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_WTHD_JUR);
+   &ciColl = &ciParent.VENDOR_WTHD_JUR;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&i).VENDOR_WTHD_JUR;
+      If All(&msgRec.WTHD_ENTITY.Value, &msgRec.WTHD_TYPE.Value, &msgRec.WTHD_JUR_CD.Value, &msgRec.DEFAULT_CLASS.Value) Then
+         &rowCtx = &ctx | ">WTHD JUR " | &msgRec.WTHD_ENTITY.Value | " " | &msgRec.WTHD_TYPE.Value | " " | &msgRec.WTHD_JUR_CD.Value;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.WTHD_ENTITY.Value, &msgRec.WTHD_TYPE.Value, &msgRec.WTHD_JUR_CD.Value, &msgRec.DEFAULT_CLASS.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "WTHD_ENTITY,WTHD_TYPE,WTHD_JUR_CD,DEFAULT_CLASS", &reuse);
+            SetKey(&ciRow, "WTHD_ENTITY", &msgRec.WTHD_ENTITY.Value, &rowCtx);
+            SetKey(&ciRow, "WTHD_TYPE", &msgRec.WTHD_TYPE.Value, &rowCtx);
+            SetKey(&ciRow, "WTHD_JUR_CD", &msgRec.WTHD_JUR_CD.Value, &rowCtx);
+            SetKey(&ciRow, "DEFAULT_CLASS", &msgRec.DEFAULT_CLASS.Value, &rowCtx);
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "VNDR_LOC,EFFDT,WTHD_ENTITY,WTHD_TYPE,WTHD_JUR_CD,DEFAULT_CLASS", &rowCtx);
+      Else
+         If All(&msgRec.WTHD_ENTITY.Value) Then
+            LogLine("E", &ctx | ">WTHD JUR", "WTHD_ENTITY, WTHD_TYPE, WTHD_JUR_CD and DEFAULT_CLASS are all required");
+         End-If;
+      End-If;
+   End-For;
+End-Function;
+
+/* VENDOR_LOC (key EFFDT), child of VNDR_LOC_SCROL.
+   Same EFFDT = correction, new EFFDT = new row copied from the current
+   row; its payment, bank and withholding rows are then set from the
+   file. Skipped as in delivered code (read-only through the CI):
+   AUTO_ASN_FLG, MATCH_OPT, ERS_FLAG, SALES_USE_TX_FLG, WTHD_SW,
+   VNDR_UPN_FLG */
+Function ProcessLocationEffdt(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &vndrLoc As string, &ctx As string)
+   Local Rowset &msgRs;
+   Local Row &msgRow;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse, &rowNew;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_LOC);
+   &ciColl = &ciParent.VENDOR_LOC;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRow = &msgRs.GetRow(&i);
+      &msgRec = &msgRow.VENDOR_LOC;
+      If All(&msgRec.EFFDT.Value) Then
+         &rowCtx = &ctx | ">EFFDT " | &msgRec.EFFDT.Value;
+         &rowNew = False;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.EFFDT.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "EFFDT", &reuse);
+            SetKey(&ciRow, "EFFDT", &msgRec.EFFDT.Value, &rowCtx);
+            &rowNew = True;
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "VNDR_LOC,EFFDT,AUTO_ASN_FLG,MATCH_OPT,ERS_FLAG,SALES_USE_TX_FLG,WTHD_SW,VNDR_UPN_FLG", &rowCtx);
+
+         ProcessPayment(&msgRow, &ciRow, &rowCtx);
+         ProcessBankAccounts(&msgRow, &ciRow, &rowNew, &vndrLoc, &rowCtx);
+         ProcessWithholding(&msgRow, &ciRow, &rowNew, &rowCtx);
+         ProcessWithholdingJur(&msgRow, &ciRow, &rowNew, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_LOC_SCROL (key VNDR_LOC), child of VENDOR */
+Function ProcessLocations(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Row &msgRow;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse, &rowNew;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_LOC_SCROL);
+   &ciColl = &ciParent.VNDR_LOC_SCROL;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRow = &msgRs.GetRow(&i);
+      &msgRec = &msgRow.VNDR_LOC_SCROL;
+      If All(&msgRec.VNDR_LOC.Value) Then
+         &rowCtx = &ctx | ">LOC " | &msgRec.VNDR_LOC.Value;
+         &rowNew = False;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.VNDR_LOC.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "VNDR_LOC", &reuse);
+            SetKey(&ciRow, "VNDR_LOC", &msgRec.VNDR_LOC.Value, &rowCtx);
+            &rowNew = True;
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "VNDR_LOC", &rowCtx);
+         ProcessLocationEffdt(&msgRow, &ciRow, &rowNew, &msgRec.VNDR_LOC.Value, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+
+/*=== OTHER SUPPLIER LEVEL COLLECTIONS ===============================*/
+
+/* VENDOR_ID_NBRS (key STD_ID_NUM_QUAL), child of VENDOR */
+Function ProcessIdNumbers(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_ID_NBRS);
+   &ciColl = &ciParent.VENDOR_ID_NBRS;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&i).VENDOR_ID_NBRS;
+      If All(&msgRec.STD_ID_NUM_QUAL.Value) Then
+         &rowCtx = &ctx | ">ID NBR " | &msgRec.STD_ID_NUM_QUAL.Value;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.STD_ID_NUM_QUAL.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "STD_ID_NUM_QUAL", &reuse);
+            SetKey(&ciRow, "STD_ID_NUM_QUAL", &msgRec.STD_ID_NUM_QUAL.Value, &rowCtx);
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "STD_ID_NUM_QUAL", &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_VAT_RGSTRN (key COUNTRY), child of VENDOR */
+Function ProcessVatRegistration(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_VAT_RGSTRN);
+   &ciColl = &ciParent.VNDR_VAT_RGSTRN;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&i).VNDR_VAT_RGSTRN;
+      If All(&msgRec.COUNTRY.Value) Then
+         &rowCtx = &ctx | ">VAT " | &msgRec.COUNTRY.Value;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.COUNTRY.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "COUNTRY", &reuse);
+            SetKey(&ciRow, "COUNTRY", &msgRec.COUNTRY.Value, &rowCtx);
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "COUNTRY", &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VENDOR_INVOICE (key EFFDT), child of VENDOR. On an add, row 1
+   already has the delivered defaults (set in SG_LoadSupplier); a row
+   in the file then overwrites them. */
+Function ProcessInvoiceOptions(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_INVOICE);
+   &ciColl = &ciParent.VENDOR_INVOICE;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&i).VENDOR_INVOICE;
+      If All(&msgRec.EFFDT.Value) Then
+         &rowCtx = &ctx | ">INVOICE " | &msgRec.EFFDT.Value;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.EFFDT.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "EFFDT", &reuse);
+            SetKey(&ciRow, "EFFDT", &msgRec.EFFDT.Value, &rowCtx);
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "EFFDT", &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_GOV_CERT (keys GOV_CLASS, EFFDT), child of VNDR_GOV_SRC */
+Function ProcessGovCertificates(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_GOV_CERT);
+   &ciColl = &ciParent.VNDR_GOV_CERT;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&i).VNDR_GOV_CERT;
+      If All(&msgRec.GOV_CLASS.Value, &msgRec.EFFDT.Value) Then
+         &rowCtx = &ctx | ">CERT " | &msgRec.GOV_CLASS.Value | " " | &msgRec.EFFDT.Value;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.GOV_CLASS.Value, &msgRec.EFFDT.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "GOV_CLASS,EFFDT", &reuse);
+            SetKey(&ciRow, "GOV_CLASS", &msgRec.GOV_CLASS.Value, &rowCtx);
+            SetKey(&ciRow, "EFFDT", &msgRec.EFFDT.Value, &rowCtx);
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "CERTIF_SOURCE,GOV_CLASS,EFFDT", &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_GOV_SRC (key CERTIF_SOURCE), child of VENDOR */
+Function ProcessGovSources(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Row &msgRow;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse, &rowNew;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_GOV_SRC);
+   &ciColl = &ciParent.VNDR_GOV_SRC;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRow = &msgRs.GetRow(&i);
+      &msgRec = &msgRow.VNDR_GOV_SRC;
+      If All(&msgRec.CERTIF_SOURCE.Value) Then
+         &rowCtx = &ctx | ">CERT SOURCE " | &msgRec.CERTIF_SOURCE.Value;
+         &rowNew = False;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.CERTIF_SOURCE.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "CERTIF_SOURCE", &reuse);
+            SetKey(&ciRow, "CERTIF_SOURCE", &msgRec.CERTIF_SOURCE.Value, &rowCtx);
+            &rowNew = True;
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "CERTIF_SOURCE", &rowCtx);
+         ProcessGovCertificates(&msgRow, &ciRow, &rowNew, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_HDR_IND_CL (keys SIC_CD_QUAL, SIC_CODE), child of VENDOR */
+Function ProcessIndustryCodes(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &ciColl, &ciRow;
+   Local integer &i;
+   Local boolean &reuse;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_HDR_IND_CL);
+   &ciColl = &ciParent.VNDR_HDR_IND_CL;
+   &reuse = &parentNew;
+
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&i).VNDR_HDR_IND_CL;
+      If All(&msgRec.SIC_CD_QUAL.Value, &msgRec.SIC_CODE.Value) Then
+         &rowCtx = &ctx | ">INDUSTRY " | &msgRec.SIC_CD_QUAL.Value | " " | &msgRec.SIC_CODE.Value;
+         &ciRow = &ciColl.ItemByKeys(&msgRec.SIC_CD_QUAL.Value, &msgRec.SIC_CODE.Value);
+         If NotFound(&ciRow) Then
+            &ciRow = GetNewRow(&ciColl, "SIC_CD_QUAL,SIC_CODE", &reuse);
+            SetKey(&ciRow, "SIC_CD_QUAL", &msgRec.SIC_CD_QUAL.Value, &rowCtx);
+            SetKey(&ciRow, "SIC_CODE", &msgRec.SIC_CODE.Value, &rowCtx);
+         End-If;
+         &reuse = False;
+         SetAllFields(&ciRow, &msgRec, "SIC_CD_QUAL,SIC_CODE", &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+
+-----------------------------------------------------------------------
+ 3D  MAIN LOADER FUNCTION (called by the AE)
+-----------------------------------------------------------------------
+
+/*---------------------------------------------------------------------
+ SG_LoadSupplier: loads the one supplier in the message.
+ Returns True when the supplier is saved, False when there were
+ errors (then nothing is saved; see &SG_FULLLOG / &SG_FIRSTERR).
+ Steps:
+  1. one supplier per file, SETID and VENDOR_ID required
+  2. add or update decided from PS_VENDOR
+  3. CI Create (add) or Get (update), in correction mode
+  4. supplier header fields (skip list as in delivered code)
+  5. on add: workflow status and invoice defaults, as delivered
+  6. all collections, in delivered order, then the new ones
+  7. save only when no error was found, so all errors are reported
+     in one run; then Cancel to release the CI
+---------------------------------------------------------------------*/
+Function SG_LoadSupplier(&msg As Message) Returns boolean
+   Local ApiObject &ci, &inv;
+   Local Rowset &msgRs0;
+   Local Row &vRow;
+   Local Record &vRec;
+   Local string &exists, &wfApproval, &ctx;
+
+   &SG_FULLLOG = "";
+   &SG_FIRSTERR = "";
+   &SG_VERR = 0;
+   &SG_MSGNM = &msg.Name;
+   &ctx = "FILE";
+
+   try
+      /* 1. one supplier per file */
+      &msgRs0 = &msg.GetRowset();
+      If &msgRs0.ActiveRowCount <> 1 Then
+         throw CreateException(0, 0, "File must contain exactly one supplier, found " | &msgRs0.ActiveRowCount);
+      End-If;
+      &vRow = &msgRs0.GetRow(1);
+      &vRec = &vRow.VENDOR;
+      &SG_SETID = &vRec.SETID.Value;
+      &SG_VID = &vRec.VENDOR_ID.Value;
+      &ctx = &SG_SETID | "/" | &SG_VID;
+      If None(&SG_SETID) Or
+            None(&SG_VID) Then
+         throw CreateException(0, 0, "SETID and VENDOR_ID are required");
+      End-If;
+
+      /* 2. add or update */
+      &exists = "";
+      SQLExec("SELECT 'Y' FROM PS_VENDOR WHERE SETID = :1 AND VENDOR_ID = :2", &SG_SETID, &SG_VID, &exists);
+      &SG_VNEW = (&exists <> "Y");
+
+      /* 3. open the CI */
+      %Session.PSMessagesMode = 1; /* collect messages, no message box */
+      %Session.PSMessages.DeleteAll();
+      &ci = %Session.GetCompIntfc(CompIntfc.VNDR_ID);
+      If &ci = Null Then
+         throw CreateException(0, 0, "Cannot open CI VNDR_ID (check CI security)");
+      End-If;
+      &ci.InteractiveMode = False;
+      &ci.GetHistoryItems = True;  /* all effective dated rows */
+      &ci.EditHistoryItems = True; /* correction mode */
+      &ci.SETID = &SG_SETID;
+      &ci.VENDOR_ID = &SG_VID;
+
+      If &SG_VNEW Then
+         If All(&vRec.VENDOR_PERSISTENCE.Value) Then
+            &ci.VENDOR_PERSISTENCE = &vRec.VENDOR_PERSISTENCE.Value;
+         End-If;
+         If Not &ci.Create() Then
+            GrabCIMessages(&ctx);
+            throw CreateException(0, 0, "CI Create failed");
+         End-If;
+      Else
+         If Not &ci.Get() Then
+            GrabCIMessages(&ctx);
+            throw CreateException(0, 0, "CI Get failed");
+         End-If;
+      End-If;
+
+      /* 4. supplier header */
+      SetAllFields(&ci, &vRec, "VENDOR_PERSISTENCE,VENDOR_NAME_SHORT,VNDR_NAME_SEQ_NUM,OFAC_STATUS,OFAC_SKIP_VAL", &ctx);
+
+      /* 5. on add, as delivered */
+      If &SG_VNEW Then
+         /* bug 22918207: new supplier waits for approval */
+         &wfApproval = "";
+         SQLExec("SELECT AP_WF_APPROVAL FROM PS_VENDOR_CONTROL WHERE SETID = :1", &SG_SETID, &wfApproval);
+         If &wfApproval = "Y" Then
+            &ci.VENDOR_STATUS = "E";
+         End-If;
+         /* invoice duplicate check defaults */
+         &inv = &ci.VENDOR_INVOICE.Item(1);
+         &inv.EFFDT = %Date;
+         &inv.EFF_STATUS = "A";
+         &inv.DUP_INVOICE_IND = "D";
+         &inv.DUP_INVOICE_ACTION = "K";
+         &inv.DUP_INV_NUM_FLG = "N";
+         &inv.DUP_INV_VENDOR_NUM = "N";
+         &inv.DUP_INV_GROSS_AMT = "N";
+         &inv.DUP_INV_DT = "N";
+         &inv.DUP_INV_BUS_UNIT = "N";
+      End-If;
+
+      /* 6. collections */
+      ProcessAddresses(&vRow, &ci, &SG_VNEW, &ctx);
+      ProcessLocations(&vRow, &ci, &SG_VNEW, &ctx);
+      ProcessContacts(&vRow, &ci, &SG_VNEW, &ctx);
+      ProcessInvoiceOptions(&vRow, &ci, &SG_VNEW, &ctx);
+      ProcessIdNumbers(&vRow, &ci, &SG_VNEW, &ctx);
+      ProcessVatRegistration(&vRow, &ci, &SG_VNEW, &ctx);
+      ProcessGovSources(&vRow, &ci, &SG_VNEW, &ctx);
+      ProcessIndustryCodes(&vRow, &ci, &SG_VNEW, &ctx);
+
+      /* 7. save */
+      If %Session.PSMessages.Count > 0 Then
+         GrabCIMessages(&ctx);
+      End-If;
+      If %Session.ErrorPending And
+            &SG_VERR = 0 Then
+         LogLine("E", &ctx, "CI has a pending error");
+      End-If;
+      If &SG_VERR = 0 Then
+         If Not &ci.Save() Then
+            GrabCIMessages(&ctx);
+            If &SG_VERR = 0 Then
+               LogLine("E", &ctx, "CI Save failed");
+            End-If;
+         Else
+            GrabCIMessages(&ctx); /* warnings from save, if any */
+         End-If;
+      End-If;
+
+   catch Exception &ex
+      LogLine("E", &ctx, &ex.ToString());
+   end-try;
+
+   /* release the CI */
+   If &ci <> Null Then
+      &ci.Cancel();
+   End-If;
+
+   If &SG_VERR = 0 Then
+      If &SG_VNEW Then
+         LogLine("I", &ctx, "Supplier added");
+      Else
+         LogLine("I", &ctx, "Supplier updated");
+      End-If;
+      Return True;
+   End-If;
+   LogLine("I", &ctx, "Supplier NOT saved, errors: " | &SG_VERR);
+   Return False;
+End-Function;
+
+
+=======================================================================
+ STEP 4  AE STEP PEOPLECODE
+ Where: your AE, the existing PeopleCode action (replace its code)
+=======================================================================
+
+import SG_UTILITIES:*;
+
+Declare Function SG_LoadSupplier PeopleCode SG_CORE_WRK.VENDOR_ID FieldFormula;
+
+Global string &SG_FULLLOG;
+Global string &SG_FIRSTERR;
+
+Local string &filePath, &fileName, &sourceFile, &fileContent, &logMessage, &status;
+Local Record &stgRec;
+Local File &dataFile;
+Local Message &msg;
+Local boolean &staged, &loaded;
+
+&staged = False;
+&InboundFileProcessing = create SG_UTILITIES:InboundFileProcessing();
+
+try
+   /* 1. read the file */
+   &filePath = &InboundFileProcessing.getInputFilePath(SG_FILE_IMP_AET.FTPID.Value);
+   &fileName = SG_FILE_IMP_AET.FILENAME.Value;
+   &sourceFile = &filePath | &fileName;
+   MessageBox(0, "", 0, 0, "Reading file " | &sourceFile);
+
+   If Not (FileExists(&sourceFile, %FilePath_Absolute) And
+         CreateJavaObject("java.io.File", &sourceFile).length() > 0) Then
+      throw CreateException(0, 0, "File not found or empty");
+   End-If;
+   /* encoding: change to "UTF8" once agreed with the sender */
+   &dataFile = GetFile(&sourceFile, "R", "ISO-8859-1", %FilePath_Absolute);
+   If Not &dataFile.IsOpen Then
+      throw CreateException(0, 0, "Cannot open file");
+   End-If;
+   &fileContent = &dataFile.GetString();
+   &dataFile.Close();
+
+   /* 2. stage the file */
+   &stgRec = CreateRecord(Record.SG_IMP_VNDR_STG);
+   &stgRec.PROCESS_INSTANCE.Value = SG_FILE_IMP_AET.PROCESS_INSTANCE.Value;
+   &stgRec.FTPID.Value = SG_FILE_IMP_AET.FTPID.Value;
+   &stgRec.FILENAME.Value = &fileName;
+   &stgRec.RULE_ID.Value = SG_FILE_IMP_AET.RULE_ID.Value;
+   &stgRec.LOAD_STATUS.Value = "NEW";
+   &stgRec.DTTM_STAMP.Value = %Datetime;
+   &stgRec.FILEDATA.Value = &fileContent;
+   &stgRec.Insert();
+   &staged = True;
+
+   /* 3. XML into the message (in memory, no Integration Broker) */
+   &msg = CreateMessage(Message.SG_CORE_VND);
+   &msg.LoadXMLString(&fileContent);
+
+   /* 4. load the supplier */
+   &loaded = SG_LoadSupplier(&msg);
+
+   /* 5. result into staging */
+   If &loaded Then
+      &status = "DONE";
+      &stgRec.ERROR_DTL.Value = "Supplier loaded";
+   Else
+      &status = "ERR";
+      &stgRec.ERROR_DTL.Value = Substring(&SG_FIRSTERR, 1, 100);
+   End-If;
+   &stgRec.LOAD_STATUS.Value = &status;
+   &stgRec.DESCRLONG.Value = &SG_FULLLOG;
+   &stgRec.DTTM_STAMP.Value = %Datetime;
+   &stgRec.Update();
+
+   &logMessage = &fileName | ": " | &status;
+   If &loaded Then
+      &InboundFileProcessing.fileDone(SG_FILE_IMP_AET.PROCESS_INSTANCE.Value, SG_FILE_IMP_AET.FTPID.Value, &fileName, &logMessage);
+   Else
+      &InboundFileProcessing.fileError(SG_FILE_IMP_AET.PROCESS_INSTANCE.Value, SG_FILE_IMP_AET.FTPID.Value, &fileName, &logMessage);
+   End-If;
+
+catch Exception &exMain
+   /* file level error: file missing, XML not readable, etc. */
+   &logMessage = "File error: " | &exMain.ToString();
+   MessageBox(0, "", 0, 0, Substring(&logMessage, 1, 250));
+   If &staged Then
+      &stgRec.LOAD_STATUS.Value = "ERR";
+      &stgRec.ERROR_DTL.Value = Substring(&logMessage, 1, 100);
+      &stgRec.DESCRLONG.Value = &SG_FULLLOG | &logMessage;
+      &stgRec.DTTM_STAMP.Value = %Datetime;
+      &stgRec.Update();
+   End-If;
+   &InboundFileProcessing.fileError(SG_FILE_IMP_AET.PROCESS_INSTANCE.Value, SG_FILE_IMP_AET.FTPID.Value, &fileName, &logMessage);
+end-try;
+
+
+=======================================================================
+ STEP 5  FIRST TEST
+=======================================================================
+ Test XML: fill the bank account (with IBAN) or remove the bank block
+ and use a payment method other than EFT. PSCAMA tags may stay, they
+ are ignored.
+
+ Run 1 (new supplier): expect LOAD_STATUS = DONE, "Supplier added".
+ If ERR: read DESCRLONG or Process Monitor > Message Log.
+
+ Check in the log:
+ - "assigned as" warnings: PeopleSoft did not keep the sequence number
+   sent in the file (ADDRESS_SEQ_NUM, CNTCT_SEQ_NUM, BANK_ACCT_SEQ_NBR).
+ - Bank errors on an unchanged account: account number masked by the
+   CI, remove the BANK_ACCOUNT_NUM check.
+ - Messages right after a new row was searched: ItemByKeys may leave a
+   message when a row is not found (NotFound clears them).
+
+ Run 2 (same file again): expect "Supplier updated", no errors and no
+ new rows on the Supplier pages.
+
+ Run 3: same file with a new EFFDT on the location and a second bank
+ account. Expect a new location row from that date with both accounts,
+ and the old row unchanged.
+
+ Send me a photo of any compile error or of DESCRLONG if something
+ fails.
