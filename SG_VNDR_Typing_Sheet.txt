@@ -1,0 +1,1276 @@
+=======================================================================
+ SG SUPPLIER INBOUND LOAD  -  BUILD GUIDE (Oracle based)
+=======================================================================
+
+ IDEA
+ ----
+ Core logic = Oracle's delivered vendor_intfc (FUNCLIB_APEIP.VENDOR_ID).
+ - Oracle's field functions (Process...Field, IsFieldPublished) are
+   COPIED unchanged from the delivered code inside App Designer.
+ - Our collection loops follow Oracle's loops line by line: same
+   ItemByKeys, same "reuse row 1 or InsertItem(1)" rule, same field
+   loop (IsFieldPublished, empty Y/N -> SetDefault -> N, Process...).
+ - Our own layer on top:
+     1. no audit actions: row found by keys = update, not found = add
+     2. errors collected (no Exit(1)), logged, supplier not saved
+     3. log to staging (ERROR_DTL, DESCRLONG) and AE message log
+     4. new collections (withholding, VAT, ID numbers, certifications,
+        industry codes) written in Oracle's style
+     5. bank check: an existing bank row may not change account/IBAN
+     6. ADDRESS_SEQ_NUM and CNTCT_SEQ_NUM from the file are set on new
+        rows (Oracle lets the component number them); a warning shows
+        if PeopleSoft assigns a different number
+
+ ORDER MATTERS: a PeopleCode function must be written above the code
+ that calls it. Keep the parts in the order of this guide.
+
+
+=======================================================================
+ STEP 1  RECORDS (done)
+=======================================================================
+ SG_CORE_WRK (Derived/Work), field VENDOR_ID.
+ SG_IMP_VNDR_STG with DESCRLONG added and table altered.
+
+
+=======================================================================
+ STEP 2  LOADER: SG_CORE_WRK.VENDOR_ID  FieldFormula
+ Parts 2A, 2B: copy from this guide.
+ Part 2C     : copy from the DELIVERED code in App Designer.
+ Parts 2D-2F : copy from this guide.
+=======================================================================
+
+-----------------------------------------------------------------------
+ 2A  DECLARATIONS
+-----------------------------------------------------------------------
+
+/* ---- our layer: shared with the AE step ---- */
+Global string &SG_FULLLOG;   /* full log text, goes to DESCRLONG */
+Global string &SG_FIRSTERR;  /* first error line, goes to ERROR_DTL */
+Global string &SG_SETID;     /* supplier being loaded */
+Global string &SG_VID;
+Global number &SG_VERR;      /* number of errors found */
+Global boolean &SG_VNEW;     /* True = supplier is being added */
+
+/* ---- Oracle's variable names ----
+   The Oracle functions copied in 2C use these exact names. Our loops
+   set them before calling those functions, as vendor_intfc does. */
+Local ApiObject &oVndrId;          /* the CI */
+Local ApiObject &oVndrAddrScrol, &oVendorAddr, &oVendorAddrPhn;
+Local ApiObject &oVndrLocScrol, &oVendorLoc, &oVendorPay, &oVndrBankAcct;
+Local ApiObject &oVndrCntctScr, &oVendorCntct, &oVndrCntctPhn;
+Local Field &FLD;                  /* current message field */
+Local string &FN;                  /* its name */
+Local any &FV;                     /* its value */
+Local string &MSGNAME, &MSGVER;    /* used by IsFieldPublished */
+Local number &DNP;                 /* used by IsFieldPublished */
+
+
+-----------------------------------------------------------------------
+ 2B  OUR HELPERS
+-----------------------------------------------------------------------
+
+/*---------------------------------------------------------------------
+ SG_LogLine: one line to the full log and the AE message log.
+ E = error (supplier not saved), W = warning, I = information.
+---------------------------------------------------------------------*/
+Function SG_LogLine(&type As string, &ctx As string, &text As string)
+   Local string &line;
+   &line = &type | " " | &ctx | " | " | &text;
+   &SG_FULLLOG = &SG_FULLLOG | &line | Char(10);
+   MessageBox(0, "", 0, 0, Substring(&line, 1, 250));
+   If &type = "E" Then
+      &SG_VERR = &SG_VERR + 1;
+      If &SG_FIRSTERR = "" Then
+         &SG_FIRSTERR = &line;
+      End-If;
+   End-If;
+End-Function;
+
+/*---------------------------------------------------------------------
+ SG_GrabCIMessages: Oracle's errorHandler() without Exit(1). Copies
+ the CI messages into our log and clears them. Type 1 = error.
+---------------------------------------------------------------------*/
+Function SG_GrabCIMessages(&ctx As string)
+   Local ApiObject &msgColl, &psMsg;
+   Local integer &m;
+   Local string &type;
+   &msgColl = %Session.PSMessages;
+   For &m = 1 To &msgColl.Count
+      &psMsg = &msgColl.Item(&m);
+      &type = "W";
+      If &psMsg.Type = 1 Then
+         &type = "E";
+      End-If;
+      SG_LogLine(&type, &ctx, "(" | &psMsg.MessageSetNumber | "," | &psMsg.MessageNumber | ") " | &psMsg.Text);
+   End-For;
+   &msgColl.DeleteAll();
+End-Function;
+
+/* SG_AfterSet: after setting a value, log any CI message with the
+   field name, so the log shows exactly which field failed. */
+Function SG_AfterSet(&ctx As string)
+   If %Session.PSMessages.Count > 0 Then
+      SG_GrabCIMessages(&ctx);
+   End-If;
+End-Function;
+
+/*---------------------------------------------------------------------
+ SG_NotFound: ItemByKeys returns Null when the row does not exist.
+ For us that means "new row" (not an error as in Oracle's change
+ logic), so any message ItemByKeys left is removed.
+---------------------------------------------------------------------*/
+Function SG_NotFound(&ciRow As ApiObject) Returns boolean
+   If &ciRow = Null Then
+      %Session.PSMessages.DeleteAll();
+      Return True;
+   End-If;
+   Return False;
+End-Function;
+
+/*---------------------------------------------------------------------
+ SG_SetKey: sets a key on a new row (used for our new collections and
+ for ADDRESS_SEQ_NUM / CNTCT_SEQ_NUM). Warns when PeopleSoft keeps
+ another value, e.g. assigns its own sequence number.
+---------------------------------------------------------------------*/
+Function SG_SetKey(&ciRow As ApiObject, &keyName As string, &keyValue As any, &ctx As string)
+   &ciRow.SetPropertyByName(&keyName, &keyValue);
+   SG_AfterSet(&ctx);
+   If &ciRow.GetPropertyByName(&keyName) <> &keyValue Then
+      SG_LogLine("W", &ctx, &keyName | " assigned as " | String(&ciRow.GetPropertyByName(&keyName)) | ", file had " | String(&keyValue));
+   End-If;
+End-Function;
+
+/*---------------------------------------------------------------------
+ SG_OracleValue: the lines Oracle repeats in every field loop.
+ Empty Y/N field: record default first, if still empty then N.
+ Result in &FV. Works on the current &FLD.
+---------------------------------------------------------------------*/
+Function SG_OracleValue()
+   If &FLD.IsYesNo And
+         None(&FLD.Value) Then
+      &FLD.SetDefault();
+      If None(&FLD.Value) Then
+         &FLD.Value = "N";
+      End-If;
+   End-If;
+   &FV = &FLD.Value;
+End-Function;
+
+/*---------------------------------------------------------------------
+ SG_CleanCopiedPhones: Oracle's "clean up rows inserted from
+ previously processed effdt". A new address/contact EFFDT row is a
+ copy of the old one, phones included. Oracle deletes the copied
+ phones; then the phones in the file are added. Oracle's condition:
+ only a row with PHONE_TYPE AND PHONE is a copied phone, so the blank
+ row the CI keeps stops the loop.
+---------------------------------------------------------------------*/
+Function SG_CleanCopiedPhones(&phnColl As ApiObject)
+   Local boolean &done;
+   Local any &phoneType, &phone;
+   &done = False;
+   Repeat
+      &phoneType = "";
+      &phone = "";
+      If &phnColl.Count >= 1 Then
+         &phoneType = &phnColl.Item(1).PHONE_TYPE;
+         &phone = &phnColl.Item(1).PHONE;
+      End-If;
+      If All(&phoneType, &phone) Then
+         &phnColl.DeleteItem(1);
+      Else
+         &done = True;
+      End-If;
+   Until &done;
+End-Function;
+
+
+-----------------------------------------------------------------------
+ 2C  ORACLE FUNCTIONS  (copy from the delivered code, do not change)
+-----------------------------------------------------------------------
+ In App Designer open record FUNCLIB_APEIP, field VENDOR_ID, event
+ FieldFormula. Copy each function below, from its "Function ..." line
+ down to its own "End-Function;", and paste it here, in this order:
+
+   1. IsFieldPublished
+   2. ProcessVendorField
+   3. ProcessVendorAddr
+   4. ProcessVendorAddrPhn
+   5. ProcessVendorLocField
+   6. ProcessVendorPayField
+   7. ProcessVndrBankField
+   8. ProcessVendorCntctField
+   9. ProcessVndrCntctPhn
+
+ Do NOT copy errorHandler or vendor_intfc.
+ After pasting, save once. If App Designer reports an unknown
+ variable, send me the name: it must be added to 2A.
+
+
+-----------------------------------------------------------------------
+ 2D  FIELD HELPER FOR THE NEW COLLECTIONS
+-----------------------------------------------------------------------
+
+/*---------------------------------------------------------------------
+ SG_SetNewCollFields: field loop for collections Oracle does not
+ handle (withholding, VAT, ID numbers, certifications, industry
+ codes). Same rule as Oracle's Process...Field functions:
+ keys are skipped; every other published field is set, an empty
+ value included (empty clears the field, as Oracle does).
+---------------------------------------------------------------------*/
+Function SG_SetNewCollFields(&ciRow As ApiObject, &msgRec As Record, &ctx As string)
+   Local integer &f;
+   For &f = 1 To &msgRec.FieldCount
+      &FLD = &msgRec.GetField(&f);
+      &FN = &FLD.Name;
+      If Not &FLD.IsKey Then
+         If IsFieldPublished(&msgRec.Name, &FN) Then
+            SG_OracleValue();
+            try
+               &ciRow.SetPropertyByName(&FN, &FV);
+            catch Exception &ex
+               SG_LogLine("E", &ctx | "." | &FN, &ex.ToString());
+            end-try;
+            SG_AfterSet(&ctx | "." | &FN);
+         End-If;
+      End-If;
+   End-For;
+End-Function;
+
+
+-----------------------------------------------------------------------
+ 2E  COLLECTION FUNCTIONS
+ Children first, then parents. Each one follows Oracle's section for
+ that collection in vendor_intfc. Differences from Oracle are marked
+ "OUR LAYER".
+ &parentNew = the parent row was added/copied in this run (Oracle:
+ parent action "A").
+-----------------------------------------------------------------------
+
+/*=== ADDRESSES ======================================================*/
+
+/* VENDOR_ADDR_PHN under VENDOR_ADDR. Oracle: ItemByKeys(PHONE_TYPE);
+   new row: reuse row 1 when it is the only row and this is the first
+   phone, else InsertItem(1); fields via ProcessVendorAddrPhn. */
+Function SG_AddressPhones(&msgParent As Row, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &phnColl;
+   Local integer &j, &f;
+   Local string &phoneType, &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_ADDR_PHN);
+   &phnColl = &oVendorAddr.VENDOR_ADDR_PHN;
+   For &j = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&j).VENDOR_ADDR_PHN;
+      &phoneType = &msgRec.PHONE_TYPE.Value;
+      If All(&phoneType) Then
+         &rowCtx = &ctx | ">PHONE " | &phoneType;
+         &oVendorAddrPhn = &phnColl.ItemByKeys(&phoneType);
+         If SG_NotFound(&oVendorAddrPhn) Then
+            If &phnColl.Count = 1 And
+                  &j = 1 Then
+               &oVendorAddrPhn = &phnColl.Item(1);
+            Else
+               &oVendorAddrPhn = &phnColl.InsertItem(1);
+            End-If;
+         End-If;
+         For &f = 1 To &msgRec.FieldCount
+            &FLD = &msgRec.GetField(&f);
+            &FN = &FLD.Name;
+            If IsFieldPublished("VENDOR_ADDR_PHN", &FN) Then
+               SG_OracleValue();
+               ProcessVendorAddrPhn(&FN, &FV);
+               SG_AfterSet(&rowCtx | "." | &FN);
+            End-If;
+         End-For;
+      End-If;
+   End-For;
+End-Function;
+
+/* VENDOR_ADDR under VNDR_ADDR_SCROL. Oracle: ItemByKeys(EFFDT);
+   new row: reuse row 1 when the address is new and this is the first
+   row, else InsertItem(1) (copy of the current row); fields via
+   ProcessVendorAddr; on a new row the copied phones are removed. */
+Function SG_AddressEffdt(&msgParent As Row, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Row &msgRow;
+   Local Record &msgRec;
+   Local ApiObject &addrColl;
+   Local integer &i, &f;
+   Local boolean &rowNew;
+   Local date &effdt;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_ADDR);
+   &addrColl = &oVndrAddrScrol.VENDOR_ADDR;
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRow = &msgRs.GetRow(&i);
+      &msgRec = &msgRow.VENDOR_ADDR;
+      &effdt = &msgRec.EFFDT.Value;
+      If All(&effdt) Then
+         &rowCtx = &ctx | ">EFFDT " | &effdt;
+         &oVendorAddr = &addrColl.ItemByKeys(&effdt);
+         &rowNew = SG_NotFound(&oVendorAddr);
+         If &rowNew Then
+            If &addrColl.Count = 1 And
+                  &i = 1 And
+                  &parentNew Then
+               &oVendorAddr = &addrColl.Item(1);
+            Else
+               &oVendorAddr = &addrColl.InsertItem(1);
+            End-If;
+         End-If;
+         For &f = 1 To &msgRec.FieldCount
+            &FLD = &msgRec.GetField(&f);
+            &FN = &FLD.Name;
+            If IsFieldPublished("VENDOR_ADDR", &FN) Then
+               SG_OracleValue();
+               ProcessVendorAddr(&FN, &FV);
+               SG_AfterSet(&rowCtx | "." | &FN);
+            End-If;
+         End-For;
+         If &rowNew Then
+            SG_CleanCopiedPhones(&oVendorAddr.VENDOR_ADDR_PHN);
+         End-If;
+         SG_AddressPhones(&msgRow, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_ADDR_SCROL under VENDOR. Oracle: ItemByKeys(ADDRESS_SEQ_NUM);
+   new row: reuse row 1 when the supplier is new and this is the
+   first row, else InsertItem(1); fields: every non-key field set
+   directly. OUR LAYER: ADDRESS_SEQ_NUM from the file is set. */
+Function SG_Addresses(&msgParent As Row, &ctx As string)
+   Local Rowset &msgRs;
+   Local Row &msgRow;
+   Local Record &msgRec;
+   Local ApiObject &scrolColl;
+   Local integer &h, &f;
+   Local boolean &rowNew;
+   Local number &seqNum;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_ADDR_SCROL);
+   &scrolColl = &oVndrId.VNDR_ADDR_SCROL;
+   For &h = 1 To &msgRs.ActiveRowCount
+      &msgRow = &msgRs.GetRow(&h);
+      &msgRec = &msgRow.VNDR_ADDR_SCROL;
+      &seqNum = &msgRec.ADDRESS_SEQ_NUM.Value;
+      If All(&seqNum) Then
+         &rowCtx = &ctx | ">ADDRESS " | &seqNum;
+         &oVndrAddrScrol = &scrolColl.ItemByKeys(&seqNum);
+         &rowNew = SG_NotFound(&oVndrAddrScrol);
+         If &rowNew Then
+            If &scrolColl.Count = 1 And
+                  &h = 1 And
+                  &SG_VNEW Then
+               &oVndrAddrScrol = &scrolColl.Item(1);
+            Else
+               &oVndrAddrScrol = &scrolColl.InsertItem(1);
+            End-If;
+            SG_SetKey(&oVndrAddrScrol, "ADDRESS_SEQ_NUM", &seqNum, &rowCtx);
+         End-If;
+         For &f = 1 To &msgRec.FieldCount
+            &FLD = &msgRec.GetField(&f);
+            If Not &FLD.IsKey Then
+               SG_OracleValue();
+               &FN = &FLD.Name;
+               &oVndrAddrScrol.SetPropertyByName(&FN, &FV);
+               SG_AfterSet(&rowCtx | "." | &FN);
+            End-If;
+         End-For;
+         SG_AddressEffdt(&msgRow, &rowNew, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+
+/*=== LOCATIONS ======================================================*/
+
+/* VENDOR_PAY under VENDOR_LOC. Oracle: "Only one row exists with
+   seq_num = 1; all actions get this row in CI" -> always Item(1);
+   fields via ProcessVendorPayField (non-key, published). */
+Function SG_Payment(&msgParent As Row, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &payColl;
+   Local integer &j, &f;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_PAY);
+   &payColl = &oVendorLoc.VENDOR_PAY;
+   &rowCtx = &ctx | ">PAYMENT";
+   For &j = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&j).VENDOR_PAY;
+      If All(&msgRec.SEQ_NUM.Value) Then
+         &oVendorPay = &payColl.Item(1);
+         For &f = 1 To &msgRec.FieldCount
+            &FLD = &msgRec.GetField(&f);
+            &FN = &FLD.Name;
+            If IsFieldPublished("VENDOR_PAY", &FN) And
+                  Not &FLD.IsKey Then
+               SG_OracleValue();
+               ProcessVendorPayField(&FN, &FV);
+               SG_AfterSet(&rowCtx | "." | &FN);
+            End-If;
+         End-For;
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_BANK_ACCT under VENDOR_LOC. Oracle: ItemByKeys with all 5
+   keys; new row: reuse row 1 when the location row is new and this is
+   the first bank row, else InsertItem(1); COUNTRY first ("Bank_ID
+   validation is done off country"), then the other fields via
+   ProcessVndrBankField.
+   OUR LAYER: bank check on existing rows; warning for a new account
+   on an existing supplier. */
+Function SG_BankAccounts(&msgParent As Row, &parentNew As boolean, &vndrLoc As string, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &bankColl;
+   Local integer &j, &f;
+   Local boolean &rowNew, &rowOk;
+   Local number &seqNbr;
+   Local string &rowCtx, &ciAcct, &ciIban, &fileAcct, &fileIban;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_BANK_ACCT);
+   &bankColl = &oVendorLoc.VNDR_BANK_ACCT;
+   For &j = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&j).VNDR_BANK_ACCT;
+      &seqNbr = &msgRec.BANK_ACCT_SEQ_NBR.Value;
+      If All(&seqNbr) Then
+         &rowCtx = &ctx | ">BANK " | &seqNbr;
+         &rowOk = True;
+         &oVndrBankAcct = &bankColl.ItemByKeys(&SG_SETID, &SG_VID, &vndrLoc, &oVendorLoc.EFFDT, &seqNbr);
+         &rowNew = SG_NotFound(&oVndrBankAcct);
+         If &rowNew Then
+            If &bankColl.Count = 1 And
+                  &j = 1 And
+                  &parentNew Then
+               &oVndrBankAcct = &bankColl.Item(1);
+            Else
+               &oVndrBankAcct = &bankColl.InsertItem(1);
+            End-If;
+         Else
+            /* OUR LAYER: an existing account may not change */
+            &ciAcct = &oVndrBankAcct.BANK_ACCOUNT_NUM;
+            &ciIban = &oVndrBankAcct.IBAN_ID;
+            &fileAcct = &msgRec.BANK_ACCOUNT_NUM.Value;
+            &fileIban = &msgRec.IBAN_ID.Value;
+            If All(&ciAcct, &fileAcct) And
+                  &ciAcct <> &fileAcct Then
+               SG_LogLine("E", &rowCtx, "Account number differs from existing account. Send a new BANK_ACCT_SEQ_NBR.");
+               &rowOk = False;
+            End-If;
+            If All(&ciIban, &fileIban) And
+                  &ciIban <> &fileIban Then
+               SG_LogLine("E", &rowCtx, "IBAN differs from existing account. Send a new BANK_ACCT_SEQ_NBR.");
+               &rowOk = False;
+            End-If;
+         End-If;
+
+         If &rowOk Then
+            /* Oracle: COUNTRY first. &FLD set to COUNTRY so that the
+               IsKey check inside ProcessVndrBankField is correct. */
+            If IsFieldPublished("VNDR_BANK_ACCT", "COUNTRY") Then
+               &FLD = &msgRec.COUNTRY;
+               ProcessVndrBankField("COUNTRY", &msgRec.COUNTRY.Value);
+               SG_AfterSet(&rowCtx | ".COUNTRY");
+            End-If;
+            For &f = 1 To &msgRec.FieldCount
+               &FLD = &msgRec.GetField(&f);
+               &FN = &FLD.Name;
+               If &FN <> "COUNTRY" Then
+                  If IsFieldPublished("VNDR_BANK_ACCT", &FN) Then
+                     SG_OracleValue();
+                     ProcessVndrBankField(&FN, &FV);
+                     SG_AfterSet(&rowCtx | "." | &FN);
+                  End-If;
+               End-If;
+            End-For;
+            If &rowNew And
+                  Not &SG_VNEW Then
+               SG_LogLine("W", &rowCtx, "New bank account on existing supplier, review before payment");
+            End-If;
+         End-If;
+      End-If;
+   End-For;
+End-Function;
+
+/* OUR LAYER: VENDOR_WTHD under VENDOR_LOC (key WTHD_ENTITY) */
+Function SG_Withholding(&msgParent As Row, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &wthdColl, &wthdRow;
+   Local integer &j;
+   Local string &entity, &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_WTHD);
+   &wthdColl = &oVendorLoc.VENDOR_WTHD;
+   For &j = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&j).VENDOR_WTHD;
+      &entity = &msgRec.WTHD_ENTITY.Value;
+      If All(&entity) Then
+         &rowCtx = &ctx | ">WTHD " | &entity;
+         &wthdRow = &wthdColl.ItemByKeys(&entity);
+         If SG_NotFound(&wthdRow) Then
+            If &wthdColl.Count = 1 And
+                  &j = 1 And
+                  &parentNew Then
+               &wthdRow = &wthdColl.Item(1);
+            Else
+               &wthdRow = &wthdColl.InsertItem(1);
+            End-If;
+            SG_SetKey(&wthdRow, "WTHD_ENTITY", &entity, &rowCtx);
+         End-If;
+         SG_SetNewCollFields(&wthdRow, &msgRec, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* OUR LAYER: VENDOR_WTHD_JUR under VENDOR_LOC
+   (keys WTHD_ENTITY, WTHD_TYPE, WTHD_JUR_CD, DEFAULT_CLASS) */
+Function SG_WithholdingJur(&msgParent As Row, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &jurColl, &jurRow;
+   Local integer &j;
+   Local string &entity, &wType, &jurCd, &dfltClass, &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_WTHD_JUR);
+   &jurColl = &oVendorLoc.VENDOR_WTHD_JUR;
+   For &j = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&j).VENDOR_WTHD_JUR;
+      &entity = &msgRec.WTHD_ENTITY.Value;
+      &wType = &msgRec.WTHD_TYPE.Value;
+      &jurCd = &msgRec.WTHD_JUR_CD.Value;
+      &dfltClass = &msgRec.DEFAULT_CLASS.Value;
+      If All(&entity, &wType, &jurCd, &dfltClass) Then
+         &rowCtx = &ctx | ">WTHD JUR " | &entity | " " | &wType | " " | &jurCd | " " | &dfltClass;
+         &jurRow = &jurColl.ItemByKeys(&entity, &wType, &jurCd, &dfltClass);
+         If SG_NotFound(&jurRow) Then
+            If &jurColl.Count = 1 And
+                  &j = 1 And
+                  &parentNew Then
+               &jurRow = &jurColl.Item(1);
+            Else
+               &jurRow = &jurColl.InsertItem(1);
+            End-If;
+            SG_SetKey(&jurRow, "WTHD_ENTITY", &entity, &rowCtx);
+            SG_SetKey(&jurRow, "WTHD_TYPE", &wType, &rowCtx);
+            SG_SetKey(&jurRow, "WTHD_JUR_CD", &jurCd, &rowCtx);
+            SG_SetKey(&jurRow, "DEFAULT_CLASS", &dfltClass, &rowCtx);
+         End-If;
+         SG_SetNewCollFields(&jurRow, &msgRec, &rowCtx);
+      Else
+         If All(&entity) Then
+            SG_LogLine("E", &ctx | ">WTHD JUR " | &entity, "WTHD_TYPE, WTHD_JUR_CD and DEFAULT_CLASS are required");
+         End-If;
+      End-If;
+   End-For;
+End-Function;
+
+/* VENDOR_LOC under VNDR_LOC_SCROL. Oracle: ItemByKeys(EFFDT); new
+   row: reuse row 1 when the location is new and this is the first
+   row, else InsertItem(1) (copy of the current row with its payment,
+   bank and withholding rows); fields via ProcessVendorLocField
+   (remit/price defaults, "N"/"D" defaults, read-only fields). */
+Function SG_LocationEffdt(&msgParent As Row, &parentNew As boolean, &vndrLoc As string, &ctx As string)
+   Local Rowset &msgRs;
+   Local Row &msgRow;
+   Local Record &msgRec;
+   Local ApiObject &locColl;
+   Local integer &i, &f;
+   Local boolean &rowNew;
+   Local date &effdt;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_LOC);
+   &locColl = &oVndrLocScrol.VENDOR_LOC;
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRow = &msgRs.GetRow(&i);
+      &msgRec = &msgRow.VENDOR_LOC;
+      &effdt = &msgRec.EFFDT.Value;
+      If All(&effdt) Then
+         &rowCtx = &ctx | ">EFFDT " | &effdt;
+         &oVendorLoc = &locColl.ItemByKeys(&effdt);
+         &rowNew = SG_NotFound(&oVendorLoc);
+         If &rowNew Then
+            If &locColl.Count = 1 And
+                  &i = 1 And
+                  &parentNew Then
+               &oVendorLoc = &locColl.Item(1);
+            Else
+               &oVendorLoc = &locColl.InsertItem(1);
+            End-If;
+         End-If;
+         For &f = 1 To &msgRec.FieldCount
+            &FLD = &msgRec.GetField(&f);
+            &FN = &FLD.Name;
+            If IsFieldPublished("VENDOR_LOC", &FN) Then
+               SG_OracleValue();
+               ProcessVendorLocField(&FN, &FV);
+               SG_AfterSet(&rowCtx | "." | &FN);
+            End-If;
+         End-For;
+         SG_Payment(&msgRow, &rowCtx);
+         SG_BankAccounts(&msgRow, &rowNew, &vndrLoc, &rowCtx);
+         SG_Withholding(&msgRow, &rowNew, &rowCtx);
+         SG_WithholdingJur(&msgRow, &rowNew, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_LOC_SCROL under VENDOR. Oracle: ItemByKeys(VNDR_LOC); new
+   row: reuse row 1 when the supplier is new and this is the first
+   row, else InsertItem(1); fields: non-key fields and VNDR_LOC set
+   directly. */
+Function SG_Locations(&msgParent As Row, &ctx As string)
+   Local Rowset &msgRs;
+   Local Row &msgRow;
+   Local Record &msgRec;
+   Local ApiObject &scrolColl;
+   Local integer &h, &f;
+   Local boolean &rowNew;
+   Local string &vndrLoc, &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_LOC_SCROL);
+   &scrolColl = &oVndrId.VNDR_LOC_SCROL;
+   For &h = 1 To &msgRs.ActiveRowCount
+      &msgRow = &msgRs.GetRow(&h);
+      &msgRec = &msgRow.VNDR_LOC_SCROL;
+      &vndrLoc = &msgRec.VNDR_LOC.Value;
+      If All(&vndrLoc) Then
+         &rowCtx = &ctx | ">LOC " | &vndrLoc;
+         &oVndrLocScrol = &scrolColl.ItemByKeys(&vndrLoc);
+         &rowNew = SG_NotFound(&oVndrLocScrol);
+         If &rowNew Then
+            If &scrolColl.Count = 1 And
+                  &h = 1 And
+                  &SG_VNEW Then
+               &oVndrLocScrol = &scrolColl.Item(1);
+            Else
+               &oVndrLocScrol = &scrolColl.InsertItem(1);
+            End-If;
+         End-If;
+         For &f = 1 To &msgRec.FieldCount
+            &FLD = &msgRec.GetField(&f);
+            &FN = &FLD.Name;
+            If Not &FLD.IsKey Or
+                  &FN = "VNDR_LOC" Then
+               SG_OracleValue();
+               &oVndrLocScrol.SetPropertyByName(&FN, &FV);
+               SG_AfterSet(&rowCtx | "." | &FN);
+            End-If;
+         End-For;
+         SG_LocationEffdt(&msgRow, &rowNew, &vndrLoc, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+
+/*=== CONTACTS =======================================================*/
+
+/* VNDR_CNTCT_PHN under VENDOR_CNTCT. Same as address phones; fields
+   via ProcessVndrCntctPhn. */
+Function SG_ContactPhones(&msgParent As Row, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &phnColl;
+   Local integer &j, &f;
+   Local string &phoneType, &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_CNTCT_PHN);
+   &phnColl = &oVendorCntct.VNDR_CNTCT_PHN;
+   For &j = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&j).VNDR_CNTCT_PHN;
+      &phoneType = &msgRec.PHONE_TYPE.Value;
+      If All(&phoneType) Then
+         &rowCtx = &ctx | ">PHONE " | &phoneType;
+         &oVndrCntctPhn = &phnColl.ItemByKeys(&phoneType);
+         If SG_NotFound(&oVndrCntctPhn) Then
+            If &phnColl.Count = 1 And
+                  &j = 1 Then
+               &oVndrCntctPhn = &phnColl.Item(1);
+            Else
+               &oVndrCntctPhn = &phnColl.InsertItem(1);
+            End-If;
+         End-If;
+         For &f = 1 To &msgRec.FieldCount
+            &FLD = &msgRec.GetField(&f);
+            &FN = &FLD.Name;
+            If IsFieldPublished("VNDR_CNTCT_PHN", &FN) Then
+               SG_OracleValue();
+               ProcessVndrCntctPhn(&FN, &FV);
+               SG_AfterSet(&rowCtx | "." | &FN);
+            End-If;
+         End-For;
+      End-If;
+   End-For;
+End-Function;
+
+/* VENDOR_CNTCT under VNDR_CNTCT_SCR. Oracle: ItemByKeys(EFFDT); new
+   row: reuse row 1 when the contact is new and this is the first row,
+   else InsertItem(1); fields via ProcessVendorCntctField; on a new
+   row the copied phones are removed. */
+Function SG_ContactEffdt(&msgParent As Row, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Row &msgRow;
+   Local Record &msgRec;
+   Local ApiObject &cntctColl;
+   Local integer &i, &f;
+   Local boolean &rowNew;
+   Local date &effdt;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_CNTCT);
+   &cntctColl = &oVndrCntctScr.VENDOR_CNTCT;
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRow = &msgRs.GetRow(&i);
+      &msgRec = &msgRow.VENDOR_CNTCT;
+      &effdt = &msgRec.EFFDT.Value;
+      If All(&effdt) Then
+         &rowCtx = &ctx | ">EFFDT " | &effdt;
+         &oVendorCntct = &cntctColl.ItemByKeys(&effdt);
+         &rowNew = SG_NotFound(&oVendorCntct);
+         If &rowNew Then
+            If &cntctColl.Count = 1 And
+                  &i = 1 And
+                  &parentNew Then
+               &oVendorCntct = &cntctColl.Item(1);
+            Else
+               &oVendorCntct = &cntctColl.InsertItem(1);
+            End-If;
+         End-If;
+         For &f = 1 To &msgRec.FieldCount
+            &FLD = &msgRec.GetField(&f);
+            &FN = &FLD.Name;
+            If IsFieldPublished("VENDOR_CNTCT", &FN) Then
+               SG_OracleValue();
+               ProcessVendorCntctField(&FN, &FV);
+               SG_AfterSet(&rowCtx | "." | &FN);
+            End-If;
+         End-For;
+         If &rowNew Then
+            SG_CleanCopiedPhones(&oVendorCntct.VNDR_CNTCT_PHN);
+         End-If;
+         SG_ContactPhones(&msgRow, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_CNTCT_SCR under VENDOR. Oracle: ItemByKeys(CNTCT_SEQ_NUM);
+   new row: reuse row 1 when it is the only row, this is the first
+   message row and CNTCT_SEQ_NUM = 1, else InsertItem(1); fields:
+   non-key fields set directly.
+   OUR LAYER: CNTCT_SEQ_NUM from the file is set. */
+Function SG_Contacts(&msgParent As Row, &ctx As string)
+   Local Rowset &msgRs;
+   Local Row &msgRow;
+   Local Record &msgRec;
+   Local ApiObject &scrolColl;
+   Local integer &h, &f;
+   Local boolean &rowNew;
+   Local number &seqNum;
+   Local string &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_CNTCT_SCR);
+   &scrolColl = &oVndrId.VNDR_CNTCT_SCR;
+   For &h = 1 To &msgRs.ActiveRowCount
+      &msgRow = &msgRs.GetRow(&h);
+      &msgRec = &msgRow.VNDR_CNTCT_SCR;
+      &seqNum = &msgRec.CNTCT_SEQ_NUM.Value;
+      If All(&seqNum) Then
+         &rowCtx = &ctx | ">CONTACT " | &seqNum;
+         &oVndrCntctScr = &scrolColl.ItemByKeys(&seqNum);
+         &rowNew = SG_NotFound(&oVndrCntctScr);
+         If &rowNew Then
+            If &scrolColl.Count = 1 And
+                  &h = 1 And
+                  &seqNum = 1 Then
+               &oVndrCntctScr = &scrolColl.Item(1);
+            Else
+               &oVndrCntctScr = &scrolColl.InsertItem(1);
+            End-If;
+            SG_SetKey(&oVndrCntctScr, "CNTCT_SEQ_NUM", &seqNum, &rowCtx);
+         End-If;
+         For &f = 1 To &msgRec.FieldCount
+            &FLD = &msgRec.GetField(&f);
+            If Not &FLD.IsKey Then
+               SG_OracleValue();
+               &FN = &FLD.Name;
+               &oVndrCntctScr.SetPropertyByName(&FN, &FV);
+               SG_AfterSet(&rowCtx | "." | &FN);
+            End-If;
+         End-For;
+         SG_ContactEffdt(&msgRow, &rowNew, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+
+/*=== NEW SUPPLIER LEVEL COLLECTIONS (OUR LAYER) =====================*/
+
+/* VENDOR_ID_NBRS under VENDOR (key STD_ID_NUM_QUAL) */
+Function SG_IdNumbers(&msgParent As Row, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &idColl, &idRow;
+   Local integer &h;
+   Local string &qual, &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VENDOR_ID_NBRS);
+   &idColl = &oVndrId.VENDOR_ID_NBRS;
+   For &h = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&h).VENDOR_ID_NBRS;
+      &qual = &msgRec.STD_ID_NUM_QUAL.Value;
+      If All(&qual) Then
+         &rowCtx = &ctx | ">ID NBR " | &qual;
+         &idRow = &idColl.ItemByKeys(&qual);
+         If SG_NotFound(&idRow) Then
+            If &idColl.Count = 1 And
+                  &h = 1 And
+                  &SG_VNEW Then
+               &idRow = &idColl.Item(1);
+            Else
+               &idRow = &idColl.InsertItem(1);
+            End-If;
+            SG_SetKey(&idRow, "STD_ID_NUM_QUAL", &qual, &rowCtx);
+         End-If;
+         SG_SetNewCollFields(&idRow, &msgRec, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_VAT_RGSTRN under VENDOR (key COUNTRY) */
+Function SG_VatRegistration(&msgParent As Row, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &vatColl, &vatRow;
+   Local integer &h;
+   Local string &country, &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_VAT_RGSTRN);
+   &vatColl = &oVndrId.VNDR_VAT_RGSTRN;
+   For &h = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&h).VNDR_VAT_RGSTRN;
+      &country = &msgRec.COUNTRY.Value;
+      If All(&country) Then
+         &rowCtx = &ctx | ">VAT " | &country;
+         &vatRow = &vatColl.ItemByKeys(&country);
+         If SG_NotFound(&vatRow) Then
+            If &vatColl.Count = 1 And
+                  &h = 1 And
+                  &SG_VNEW Then
+               &vatRow = &vatColl.Item(1);
+            Else
+               &vatRow = &vatColl.InsertItem(1);
+            End-If;
+            SG_SetKey(&vatRow, "COUNTRY", &country, &rowCtx);
+         End-If;
+         SG_SetNewCollFields(&vatRow, &msgRec, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_GOV_CERT under VNDR_GOV_SRC (keys GOV_CLASS, EFFDT) */
+Function SG_GovCertificates(&msgParent As Row, &ciParent As ApiObject, &parentNew As boolean, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &certColl, &certRow;
+   Local integer &i;
+   Local string &govClass, &rowCtx;
+   Local date &effdt;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_GOV_CERT);
+   &certColl = &ciParent.VNDR_GOV_CERT;
+   For &i = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&i).VNDR_GOV_CERT;
+      &govClass = &msgRec.GOV_CLASS.Value;
+      &effdt = &msgRec.EFFDT.Value;
+      If All(&govClass, &effdt) Then
+         &rowCtx = &ctx | ">CERT " | &govClass | " " | &effdt;
+         &certRow = &certColl.ItemByKeys(&govClass, &effdt);
+         If SG_NotFound(&certRow) Then
+            If &certColl.Count = 1 And
+                  &i = 1 And
+                  &parentNew Then
+               &certRow = &certColl.Item(1);
+            Else
+               &certRow = &certColl.InsertItem(1);
+            End-If;
+            SG_SetKey(&certRow, "GOV_CLASS", &govClass, &rowCtx);
+            SG_SetKey(&certRow, "EFFDT", &effdt, &rowCtx);
+         End-If;
+         SG_SetNewCollFields(&certRow, &msgRec, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_GOV_SRC under VENDOR (key CERTIF_SOURCE) */
+Function SG_GovSources(&msgParent As Row, &ctx As string)
+   Local Rowset &msgRs;
+   Local Row &msgRow;
+   Local Record &msgRec;
+   Local ApiObject &srcColl, &srcRow;
+   Local integer &h;
+   Local boolean &rowNew;
+   Local string &source, &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_GOV_SRC);
+   &srcColl = &oVndrId.VNDR_GOV_SRC;
+   For &h = 1 To &msgRs.ActiveRowCount
+      &msgRow = &msgRs.GetRow(&h);
+      &msgRec = &msgRow.VNDR_GOV_SRC;
+      &source = &msgRec.CERTIF_SOURCE.Value;
+      If All(&source) Then
+         &rowCtx = &ctx | ">CERT SOURCE " | &source;
+         &srcRow = &srcColl.ItemByKeys(&source);
+         &rowNew = SG_NotFound(&srcRow);
+         If &rowNew Then
+            If &srcColl.Count = 1 And
+                  &h = 1 And
+                  &SG_VNEW Then
+               &srcRow = &srcColl.Item(1);
+            Else
+               &srcRow = &srcColl.InsertItem(1);
+            End-If;
+            SG_SetKey(&srcRow, "CERTIF_SOURCE", &source, &rowCtx);
+         End-If;
+         SG_SetNewCollFields(&srcRow, &msgRec, &rowCtx);
+         SG_GovCertificates(&msgRow, &srcRow, &rowNew, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+/* VNDR_HDR_IND_CL under VENDOR (keys SIC_CD_QUAL, SIC_CODE) */
+Function SG_IndustryCodes(&msgParent As Row, &ctx As string)
+   Local Rowset &msgRs;
+   Local Record &msgRec;
+   Local ApiObject &indColl, &indRow;
+   Local integer &h;
+   Local string &qual, &code, &rowCtx;
+
+   &msgRs = &msgParent.GetRowset(Scroll.VNDR_HDR_IND_CL);
+   &indColl = &oVndrId.VNDR_HDR_IND_CL;
+   For &h = 1 To &msgRs.ActiveRowCount
+      &msgRec = &msgRs.GetRow(&h).VNDR_HDR_IND_CL;
+      &qual = &msgRec.SIC_CD_QUAL.Value;
+      &code = &msgRec.SIC_CODE.Value;
+      If All(&qual, &code) Then
+         &rowCtx = &ctx | ">INDUSTRY " | &qual | " " | &code;
+         &indRow = &indColl.ItemByKeys(&qual, &code);
+         If SG_NotFound(&indRow) Then
+            If &indColl.Count = 1 And
+                  &h = 1 And
+                  &SG_VNEW Then
+               &indRow = &indColl.Item(1);
+            Else
+               &indRow = &indColl.InsertItem(1);
+            End-If;
+            SG_SetKey(&indRow, "SIC_CD_QUAL", &qual, &rowCtx);
+            SG_SetKey(&indRow, "SIC_CODE", &code, &rowCtx);
+         End-If;
+         SG_SetNewCollFields(&indRow, &msgRec, &rowCtx);
+      End-If;
+   End-For;
+End-Function;
+
+
+-----------------------------------------------------------------------
+ 2F  MAIN LOADER FUNCTION (called by the AE)
+-----------------------------------------------------------------------
+
+/*---------------------------------------------------------------------
+ SG_LoadSupplier: loads the one supplier in the message.
+ Returns True when saved, False when errors were found (nothing
+ saved; see &SG_FULLLOG and &SG_FIRSTERR).
+ Follows vendor_intfc:
+  - VENDOR_PERSISTENCE "S" (single payment supplier) is not processed
+  - CI in non-interactive correction mode
+  - VAT_SW first "N", the file value then overrides
+  - header loop: CREATED_* only on add (bug 22293657), OFAC_STATUS /
+    OFAC_SKIP_VAL skipped, SUPPAUDIT_FLG skipped, VENDOR_STATUS from
+    the file only when supplier workflow approval is off (bug
+    22918207), all other fields via ProcessVendorField
+  - collections in Oracle's order: addresses, locations, contacts
+  - on add: VENDOR_INVOICE defaults (the file's VENDOR_INVOICE rows
+    are not used, as in Oracle)
+  - ErrorPending check, Save, Cancel
+ OUR LAYER: add/update decided from PS_VENDOR, new collections after
+ Oracle's, all errors collected, save only when there is none.
+---------------------------------------------------------------------*/
+Function SG_LoadSupplier(&msg As Message) Returns boolean
+   Local ApiObject &inv;
+   Local Rowset &msgRs0;
+   Local Row &vRow;
+   Local Record &vRec;
+   Local integer &f;
+   Local string &exists, &wfApproval, &ctx;
+
+   &SG_FULLLOG = "";
+   &SG_FIRSTERR = "";
+   &SG_VERR = 0;
+   &ctx = "FILE";
+   &MSGNAME = &msg.Name;   /* as Oracle, for IsFieldPublished */
+   &MSGVER = "VERSION_1";
+   &oVndrId = Null;
+
+   try
+      /* one supplier per file */
+      &msgRs0 = &msg.GetRowset();
+      If &msgRs0.ActiveRowCount <> 1 Then
+         throw CreateException(0, 0, "File must contain exactly one supplier, found " | &msgRs0.ActiveRowCount);
+      End-If;
+      &vRow = &msgRs0.GetRow(1);
+      &vRec = &vRow.VENDOR;
+      &SG_SETID = &vRec.SETID.Value;
+      &SG_VID = &vRec.VENDOR_ID.Value;
+      &ctx = &SG_SETID | "/" | &SG_VID;
+      If None(&SG_SETID) Or
+            None(&SG_VID) Then
+         throw CreateException(0, 0, "SETID and VENDOR_ID are required");
+      End-If;
+
+      /* Oracle: single payment suppliers are not processed */
+      If &vRec.VENDOR_PERSISTENCE.Value = "S" Then
+         throw CreateException(0, 0, "Single payment supplier (VENDOR_PERSISTENCE S) is not processed, as in the delivered code");
+      End-If;
+
+      /* OUR LAYER: add or update */
+      &exists = "";
+      SQLExec("SELECT 'Y' FROM PS_VENDOR WHERE SETID = :1 AND VENDOR_ID = :2", &SG_SETID, &SG_VID, &exists);
+      &SG_VNEW = (&exists <> "Y");
+
+      /* Oracle: open the CI */
+      %Session.PSMessagesMode = 1;
+      %Session.PSMessages.DeleteAll();
+      &oVndrId = %Session.GetCompIntfc(CompIntfc.VNDR_ID);
+      If &oVndrId = Null Then
+         throw CreateException(0, 0, "Cannot open CI VNDR_ID (check CI security)");
+      End-If;
+      &oVndrId.InteractiveMode = False;
+      &oVndrId.GetHistoryItems = True;
+      &oVndrId.EditHistoryItems = True;
+      &oVndrId.SETID = &SG_SETID;
+      &oVndrId.VENDOR_ID = &SG_VID;
+      &oVndrId.VENDOR_PERSISTENCE = &vRec.VENDOR_PERSISTENCE.Value;
+
+      If &SG_VNEW Then
+         If Not &oVndrId.Create() Then
+            SG_GrabCIMessages(&ctx);
+            throw CreateException(0, 0, "CI Create failed");
+         End-If;
+      Else
+         If Not &oVndrId.Get() Then
+            SG_GrabCIMessages(&ctx);
+            throw CreateException(0, 0, "CI Get failed");
+         End-If;
+      End-If;
+
+      /* Oracle: header fields */
+      &oVndrId.SetPropertyByName("VAT_SW", "N");
+      &wfApproval = "";
+      SQLExec("SELECT AP_WF_APPROVAL FROM PS_VENDOR_CONTROL WHERE SETID = :1", &SG_SETID, &wfApproval);
+      For &f = 1 To &vRec.FieldCount
+         &FLD = &vRec.GetField(&f);
+         &FN = &FLD.Name;
+         If (&FN <> "CREATED_DTTM" And
+               &FN <> "CREATED_BY_USER") Or
+               &SG_VNEW Then
+            If &FN <> "OFAC_STATUS" And
+                  &FN <> "OFAC_SKIP_VAL" Then
+               If IsFieldPublished("VENDOR", &FN) Then
+                  SG_OracleValue();
+                  Evaluate &FN
+                  When = "SUPPAUDIT_FLG"
+                     Break;
+                  When = "VENDOR_STATUS"
+                     If &wfApproval = "N" Then
+                        ProcessVendorField(&FN, &FV);
+                     End-If;
+                     Break;
+                  When-Other
+                     ProcessVendorField(&FN, &FV);
+                  End-Evaluate;
+                  SG_AfterSet(&ctx | "." | &FN);
+               End-If;
+            End-If;
+         End-If;
+      End-For;
+
+      /* collections, Oracle's order */
+      SG_Addresses(&vRow, &ctx);
+      SG_Locations(&vRow, &ctx);
+      SG_Contacts(&vRow, &ctx);
+
+      /* Oracle: invoice defaults on add */
+      If &SG_VNEW Then
+         &inv = &oVndrId.VENDOR_INVOICE.Item(1);
+         &inv.EFFDT = %Date;
+         &inv.EFF_STATUS = "A";
+         &inv.DUP_INVOICE_IND = "D";
+         &inv.DUP_INVOICE_ACTION = "K";
+         &inv.DUP_INV_NUM_FLG = "N";
+         &inv.DUP_INV_VENDOR_NUM = "N";
+         &inv.DUP_INV_GROSS_AMT = "N";
+         &inv.DUP_INV_DT = "N";
+         &inv.DUP_INV_BUS_UNIT = "N";
+         SG_AfterSet(&ctx | ">INVOICE");
+      End-If;
+
+      /* OUR LAYER: new collections */
+      SG_IdNumbers(&vRow, &ctx);
+      SG_VatRegistration(&vRow, &ctx);
+      SG_GovSources(&vRow, &ctx);
+      SG_IndustryCodes(&vRow, &ctx);
+
+      /* Oracle: stop on a pending CI error; then save */
+      SG_AfterSet(&ctx);
+      If %Session.ErrorPending And
+            &SG_VERR = 0 Then
+         SG_LogLine("E", &ctx, "Errors occurred while setting properties of the VNDR_ID component interface");
+      End-If;
+      If &SG_VERR = 0 Then
+         If &oVndrId.Save() Then
+            SG_AfterSet(&ctx); /* warnings from save, if any */
+         Else
+            SG_GrabCIMessages(&ctx);
+            If &SG_VERR = 0 Then
+               SG_LogLine("E", &ctx, "CI Save failed");
+            End-If;
+         End-If;
+      End-If;
+
+   catch Exception &ex
+      SG_LogLine("E", &ctx, &ex.ToString());
+   end-try;
+
+   /* Oracle: close the CI */
+   If &oVndrId <> Null Then
+      &oVndrId.Cancel();
+   End-If;
+
+   If &SG_VERR = 0 Then
+      If &SG_VNEW Then
+         SG_LogLine("I", &ctx, "Supplier added");
+      Else
+         SG_LogLine("I", &ctx, "Supplier updated");
+      End-If;
+      Return True;
+   End-If;
+   SG_LogLine("I", &ctx, "Supplier NOT saved, errors: " | &SG_VERR);
+   Return False;
+End-Function;
+
+
+=======================================================================
+ STEP 3  AE STEP PEOPLECODE (same as before, repeated here)
+ Where: your AE, the PeopleCode action
+=======================================================================
+
+import SG_UTILITIES:*;
+
+Declare Function SG_LoadSupplier PeopleCode SG_CORE_WRK.VENDOR_ID FieldFormula;
+
+Global string &SG_FULLLOG;
+Global string &SG_FIRSTERR;
+
+Local string &filePath, &fileName, &sourceFile, &fileContent, &logMessage, &status;
+Local Record &stgRec;
+Local File &dataFile;
+Local Message &msg;
+Local boolean &staged, &loaded;
+
+&staged = False;
+&InboundFileProcessing = create SG_UTILITIES:InboundFileProcessing();
+
+try
+   /* 1. read the file */
+   &filePath = &InboundFileProcessing.getInputFilePath(SG_FILE_IMP_AET.FTPID.Value);
+   &fileName = SG_FILE_IMP_AET.FILENAME.Value;
+   &sourceFile = &filePath | &fileName;
+   MessageBox(0, "", 0, 0, "Reading file " | &sourceFile);
+
+   If Not (FileExists(&sourceFile, %FilePath_Absolute) And
+         CreateJavaObject("java.io.File", &sourceFile).length() > 0) Then
+      throw CreateException(0, 0, "File not found or empty");
+   End-If;
+   /* encoding: change to "UTF8" once agreed with the sender */
+   &dataFile = GetFile(&sourceFile, "R", "ISO-8859-1", %FilePath_Absolute);
+   If Not &dataFile.IsOpen Then
+      throw CreateException(0, 0, "Cannot open file");
+   End-If;
+   &fileContent = &dataFile.GetString();
+   &dataFile.Close();
+
+   /* 2. stage the file */
+   &stgRec = CreateRecord(Record.SG_IMP_VNDR_STG);
+   &stgRec.PROCESS_INSTANCE.Value = SG_FILE_IMP_AET.PROCESS_INSTANCE.Value;
+   &stgRec.FTPID.Value = SG_FILE_IMP_AET.FTPID.Value;
+   &stgRec.FILENAME.Value = &fileName;
+   &stgRec.RULE_ID.Value = SG_FILE_IMP_AET.RULE_ID.Value;
+   &stgRec.LOAD_STATUS.Value = "NEW";
+   &stgRec.DTTM_STAMP.Value = %Datetime;
+   &stgRec.FILEDATA.Value = &fileContent;
+   &stgRec.Insert();
+   &staged = True;
+
+   /* 3. XML into the message (in memory, no Integration Broker) */
+   &msg = CreateMessage(Message.SG_CORE_VND);
+   &msg.LoadXMLString(&fileContent);
+
+   /* 4. load the supplier */
+   &loaded = SG_LoadSupplier(&msg);
+
+   /* 5. result into staging */
+   If &loaded Then
+      &status = "DONE";
+      &stgRec.ERROR_DTL.Value = "Supplier loaded";
+   Else
+      &status = "ERR";
+      &stgRec.ERROR_DTL.Value = Substring(&SG_FIRSTERR, 1, 100);
+   End-If;
+   &stgRec.LOAD_STATUS.Value = &status;
+   &stgRec.DESCRLONG.Value = &SG_FULLLOG;
+   &stgRec.DTTM_STAMP.Value = %Datetime;
+   &stgRec.Update();
+
+   &logMessage = &fileName | ": " | &status;
+   If &loaded Then
+      &InboundFileProcessing.fileDone(SG_FILE_IMP_AET.PROCESS_INSTANCE.Value, SG_FILE_IMP_AET.FTPID.Value, &fileName, &logMessage);
+   Else
+      &InboundFileProcessing.fileError(SG_FILE_IMP_AET.PROCESS_INSTANCE.Value, SG_FILE_IMP_AET.FTPID.Value, &fileName, &logMessage);
+   End-If;
+
+catch Exception &exMain
+   /* file level error: file missing, XML not readable, etc. */
+   &logMessage = "File error: " | &exMain.ToString();
+   MessageBox(0, "", 0, 0, Substring(&logMessage, 1, 250));
+   If &staged Then
+      &stgRec.LOAD_STATUS.Value = "ERR";
+      &stgRec.ERROR_DTL.Value = Substring(&logMessage, 1, 100);
+      &stgRec.DESCRLONG.Value = &SG_FULLLOG | &logMessage;
+      &stgRec.DTTM_STAMP.Value = %Datetime;
+      &stgRec.Update();
+   End-If;
+   &InboundFileProcessing.fileError(SG_FILE_IMP_AET.PROCESS_INSTANCE.Value, SG_FILE_IMP_AET.FTPID.Value, &fileName, &logMessage);
+end-try;
+
+
+=======================================================================
+ STEP 4  FIRST TEST
+=======================================================================
+ Run 1 (new supplier): expect LOAD_STATUS = DONE, "Supplier added".
+ Run 2 (same file again): "Supplier updated", no errors, no new rows.
+ Run 3: new EFFDT on the location plus a second bank account: a new
+ location row from that date with both accounts, old row unchanged.
+
+ In the log, look for:
+ - "assigned as": PeopleSoft did not keep a sequence number
+ - bank errors on an unchanged account: account number masked
+ - errors on withholding / VAT / ID numbers / certifications /
+   industry codes fields: a field that is read-only in the CI; send
+   me the line, it gets a skip like Oracle's lists
