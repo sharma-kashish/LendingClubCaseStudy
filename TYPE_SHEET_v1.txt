@@ -1,0 +1,1492 @@
+#######################################################################
+ PART 1 OF 2:  SG_CORE_WRK.VENDOR_ID  FieldFormula
+ Copy everything from the next line down to the "END OF PART 1" line.
+#######################################################################
+
+/*=====================================================================
+  SG supplier inbound load through CI VNDR_ID.
+  Built like delivered vendor_intfc (FUNCLIB_APEIP.VENDOR_ID): same
+  field functions (pasted unchanged below), same sections and order.
+  Lines marked "SG specific" differ from the delivered logic.
+=====================================================================*/
+
+/* SG specific: SetID scope check. Replace this line with the Declare
+   of your configuration function (record, field and event). */
+Declare Function CUSTOBYBU PeopleCode SG_REPLACE_WRK.FUNCLIB FieldFormula;
+
+/* Shared with the AE step */
+Global string &SG_FULLLOG;   /* full log, saved in DESCRLONG */
+Global string &SG_SETID;
+Global string &SG_VID;
+Global number &SG_VERR;      /* error count */
+Global boolean &SG_VNEW;     /* True = new supplier */
+
+/* Oracle's variable names, used by the pasted Oracle functions */
+Local ApiObject &oVndrId;
+Local ApiObject &oVndrAddrScrol, &oVendorAddr, &oVendorAddrPhn;
+Local ApiObject &oVndrLocScrol, &oVendorLoc, &oVendorPay, &oVndrBankAcct;
+Local ApiObject &oVndrCntctScr, &oVendorCntct, &oVndrCntctPhn;
+Local Field &FLD;
+Local string &FN;
+Local any &FV;
+Local string &MSGNAME, &MSGVER;
+Local number &DNP;
+
+/* SG specific: CI rows of the extra collections */
+Local ApiObject &oVendorWthd, &oVendorWthdJur, &oVendorIdNbrs, &oVndrVatRgstrn;
+Local ApiObject &oVndrGovSrc, &oVndrGovCert, &oVndrHdrIndCl;
+
+
+/* Log line: E = error (not saved), W = warning, I = information */
+Function SG_LogLine(&type As string, &ctx As string, &text As string)
+   Local string &line;
+   &line = &type | " " | &ctx | " | " | &text;
+   &SG_FULLLOG = &SG_FULLLOG | &line | Char(10);
+   MessageBox(0, "", 0, 0, Substring(&line, 1, 250));
+   If &type = "E" Then
+      &SG_VERR = &SG_VERR + 1;
+   End-If;
+End-Function;
+
+/* Oracle's errorHandler without Exit(1). A CI message is an error only
+   when the CI has an error pending (as in vendor_intfc), else a
+   warning. [Source] = record.field of the message. */
+Function SG_errorHandler(&ctx As string)
+   Local ApiObject &oPSMessageCollection, &oPSMessage;
+   Local integer &m;
+   Local string &type;
+   Local boolean &errorPending;
+
+   &oPSMessageCollection = %Session.PSMessages;
+   If &oPSMessageCollection.Count = 0 Then
+      Return;
+   End-If;
+   &errorPending = %Session.ErrorPending;
+   For &m = 1 To &oPSMessageCollection.Count
+      &oPSMessage = &oPSMessageCollection.Item(&m);
+      &type = "W";
+      If &oPSMessage.Type = 1 And
+            &errorPending Then
+         &type = "E";
+      End-If;
+      SG_LogLine(&type, &ctx, "(" | &oPSMessage.MessageSetNumber | "," | &oPSMessage.MessageNumber | ") " | &oPSMessage.Text | " [" | &oPSMessage.Source | "]");
+   End-For;
+   &oPSMessageCollection.DeleteAll();
+End-Function;
+
+/* Pre-check: True when all keys are filled. A block with data but a
+   missing key is an error; a completely empty block is ignored. */
+Function SG_ValidRow(&rec As Record, &keyList As string, &ctx As string) Returns boolean
+   Local array of string &keys;
+   Local integer &k, &f;
+   Local boolean &keysOk;
+   Local any &val;
+
+   &keys = Split(&keyList, ",");
+   &keysOk = True;
+   For &k = 1 To &keys.Len
+      &val = &rec.GetField(@("Field." | &keys [&k])).Value;
+      If None(&val) Then
+         &keysOk = False;
+      End-If;
+   End-For;
+   If &keysOk Then
+      Return True;
+   End-If;
+   For &f = 1 To &rec.FieldCount
+      &val = &rec.GetField(&f).Value;
+      If All(&val) Then
+         SG_LogLine("E", &ctx, &rec.Name | " has data but key " | &keyList | " is missing");
+         Return False;
+      End-If;
+   End-For;
+   Return False;
+End-Function;
+
+/*---------------------------------------------------------------------
+  SG specific: minimum data check before the CI is opened.
+  Required: supplier name, at least one address (with an EFFDT row
+  and a country) and at least one location (with an EFFDT row).
+  DEFAULT_LOC, when sent, must be one of the locations in the file.
+  Every block with data must have its keys.
+---------------------------------------------------------------------*/
+Function SG_PreValidate(&vRow As Row, &ctx As string)
+   Local Rowset &rsA, &rsAE, &rsAP, &rsL, &rsLE, &rsX, &rsY;
+   Local Record &vRec, &rec;
+   Local integer &a, &b, &c, &nAddr, &nEff, &nLoc;
+   Local string &ctxA, &ctxB, &defLoc, &vndrLoc;
+   Local boolean &defLocFound, &ok;
+   Local any &val;
+
+   &vRec = &vRow.GetRecord(Record.VENDOR);
+   &val = &vRec.NAME1.Value;
+   If None(&val) Then
+      SG_LogLine("E", &ctx, "NAME1 (supplier name) is required");
+   End-If;
+   &defLoc = &vRec.DEFAULT_LOC.Value;
+   &defLocFound = False;
+
+   /* addresses */
+   &nAddr = 0;
+   &rsA = &vRow.GetRowset(Scroll.VNDR_ADDR_SCROL);
+   For &a = 1 To &rsA.ActiveRowCount
+      &rec = &rsA.GetRow(&a).GetRecord(Record.VNDR_ADDR_SCROL);
+      If SG_ValidRow(&rec, "ADDRESS_SEQ_NUM", &ctx | ">ADDRESS") Then
+         &nAddr = &nAddr + 1;
+         &ctxA = &ctx | ">ADDRESS " | &rec.ADDRESS_SEQ_NUM.Value;
+         &nEff = 0;
+         &rsAE = &rsA.GetRow(&a).GetRowset(Scroll.VENDOR_ADDR);
+         For &b = 1 To &rsAE.ActiveRowCount
+            &rec = &rsAE.GetRow(&b).GetRecord(Record.VENDOR_ADDR);
+            If SG_ValidRow(&rec, "EFFDT", &ctxA) Then
+               &nEff = &nEff + 1;
+               &ctxB = &ctxA | ">EFFDT " | &rec.EFFDT.Value;
+               &val = &rec.COUNTRY.Value;
+               If None(&val) Then
+                  SG_LogLine("E", &ctxB, "COUNTRY is required");
+               End-If;
+               &rsAP = &rsAE.GetRow(&b).GetRowset(Scroll.VENDOR_ADDR_PHN);
+               For &c = 1 To &rsAP.ActiveRowCount
+                  &ok = SG_ValidRow(&rsAP.GetRow(&c).GetRecord(Record.VENDOR_ADDR_PHN), "PHONE_TYPE", &ctxB);
+               End-For;
+            End-If;
+         End-For;
+         If &nEff = 0 Then
+            SG_LogLine("E", &ctxA, "Address has no effective dated row (VENDOR_ADDR with EFFDT)");
+         End-If;
+      End-If;
+   End-For;
+   If &nAddr = 0 Then
+      SG_LogLine("E", &ctx, "At least one address is required");
+   End-If;
+
+   /* locations */
+   &nLoc = 0;
+   &rsL = &vRow.GetRowset(Scroll.VNDR_LOC_SCROL);
+   For &a = 1 To &rsL.ActiveRowCount
+      &rec = &rsL.GetRow(&a).GetRecord(Record.VNDR_LOC_SCROL);
+      If SG_ValidRow(&rec, "VNDR_LOC", &ctx | ">LOC") Then
+         &nLoc = &nLoc + 1;
+         &vndrLoc = &rec.VNDR_LOC.Value;
+         If &vndrLoc = &defLoc Then
+            &defLocFound = True;
+         End-If;
+         &ctxA = &ctx | ">LOC " | &vndrLoc;
+         &nEff = 0;
+         &rsLE = &rsL.GetRow(&a).GetRowset(Scroll.VENDOR_LOC);
+         For &b = 1 To &rsLE.ActiveRowCount
+            &rec = &rsLE.GetRow(&b).GetRecord(Record.VENDOR_LOC);
+            If SG_ValidRow(&rec, "EFFDT", &ctxA) Then
+               &nEff = &nEff + 1;
+               &ctxB = &ctxA | ">EFFDT " | &rec.EFFDT.Value;
+               &rsX = &rsLE.GetRow(&b).GetRowset(Scroll.VNDR_BANK_ACCT);
+               For &c = 1 To &rsX.ActiveRowCount
+                  &ok = SG_ValidRow(&rsX.GetRow(&c).GetRecord(Record.VNDR_BANK_ACCT), "BANK_ACCT_SEQ_NBR", &ctxB);
+               End-For;
+               &rsX = &rsLE.GetRow(&b).GetRowset(Scroll.VENDOR_WTHD);
+               For &c = 1 To &rsX.ActiveRowCount
+                  &ok = SG_ValidRow(&rsX.GetRow(&c).GetRecord(Record.VENDOR_WTHD), "WTHD_ENTITY", &ctxB);
+               End-For;
+               &rsX = &rsLE.GetRow(&b).GetRowset(Scroll.VENDOR_WTHD_JUR);
+               For &c = 1 To &rsX.ActiveRowCount
+                  &ok = SG_ValidRow(&rsX.GetRow(&c).GetRecord(Record.VENDOR_WTHD_JUR), "WTHD_ENTITY,WTHD_TYPE,WTHD_JUR_CD,DEFAULT_CLASS", &ctxB);
+               End-For;
+            End-If;
+         End-For;
+         If &nEff = 0 Then
+            SG_LogLine("E", &ctxA, "Location has no effective dated row (VENDOR_LOC with EFFDT)");
+         End-If;
+      End-If;
+   End-For;
+   If &nLoc = 0 Then
+      SG_LogLine("E", &ctx, "At least one location is required");
+   End-If;
+   If All(&defLoc) And
+         Not &defLocFound Then
+      SG_LogLine("E", &ctx, "DEFAULT_LOC " | &defLoc | " is not one of the locations in the file");
+   End-If;
+
+   /* contacts */
+   &rsA = &vRow.GetRowset(Scroll.VNDR_CNTCT_SCR);
+   For &a = 1 To &rsA.ActiveRowCount
+      &rec = &rsA.GetRow(&a).GetRecord(Record.VNDR_CNTCT_SCR);
+      If SG_ValidRow(&rec, "CNTCT_SEQ_NUM", &ctx | ">CONTACT") Then
+         &ctxA = &ctx | ">CONTACT " | &rec.CNTCT_SEQ_NUM.Value;
+         &rsAE = &rsA.GetRow(&a).GetRowset(Scroll.VENDOR_CNTCT);
+         For &b = 1 To &rsAE.ActiveRowCount
+            &rec = &rsAE.GetRow(&b).GetRecord(Record.VENDOR_CNTCT);
+            If SG_ValidRow(&rec, "EFFDT", &ctxA) Then
+               &ctxB = &ctxA | ">EFFDT " | &rec.EFFDT.Value;
+               &rsAP = &rsAE.GetRow(&b).GetRowset(Scroll.VNDR_CNTCT_PHN);
+               For &c = 1 To &rsAP.ActiveRowCount
+                  &ok = SG_ValidRow(&rsAP.GetRow(&c).GetRecord(Record.VNDR_CNTCT_PHN), "PHONE_TYPE", &ctxB);
+               End-For;
+            End-If;
+         End-For;
+      End-If;
+   End-For;
+
+   /* extra collections: keys only */
+   &rsX = &vRow.GetRowset(Scroll.VENDOR_ID_NBRS);
+   For &a = 1 To &rsX.ActiveRowCount
+      &ok = SG_ValidRow(&rsX.GetRow(&a).GetRecord(Record.VENDOR_ID_NBRS), "STD_ID_NUM_QUAL", &ctx);
+   End-For;
+   &rsX = &vRow.GetRowset(Scroll.VNDR_VAT_RGSTRN);
+   For &a = 1 To &rsX.ActiveRowCount
+      &ok = SG_ValidRow(&rsX.GetRow(&a).GetRecord(Record.VNDR_VAT_RGSTRN), "COUNTRY", &ctx);
+   End-For;
+   &rsX = &vRow.GetRowset(Scroll.VNDR_GOV_SRC);
+   For &a = 1 To &rsX.ActiveRowCount
+      &rec = &rsX.GetRow(&a).GetRecord(Record.VNDR_GOV_SRC);
+      If SG_ValidRow(&rec, "CERTIF_SOURCE", &ctx) Then
+         &rsY = &rsX.GetRow(&a).GetRowset(Scroll.VNDR_GOV_CERT);
+         For &b = 1 To &rsY.ActiveRowCount
+            &ok = SG_ValidRow(&rsY.GetRow(&b).GetRecord(Record.VNDR_GOV_CERT), "GOV_CLASS,EFFDT", &ctx | ">CERT SOURCE " | &rec.CERTIF_SOURCE.Value);
+         End-For;
+      End-If;
+   End-For;
+   &rsX = &vRow.GetRowset(Scroll.VNDR_HDR_IND_CL);
+   For &a = 1 To &rsX.ActiveRowCount
+      &ok = SG_ValidRow(&rsX.GetRow(&a).GetRecord(Record.VNDR_HDR_IND_CL), "SIC_CD_QUAL,SIC_CODE", &ctx);
+   End-For;
+End-Function;
+
+
+/*#####################################################################
+  PASTE ORACLE FUNCTIONS HERE, unchanged, from FUNCLIB_APEIP.VENDOR_ID
+  FieldFormula, in this order:
+    1. IsFieldPublished          6. ProcessVendorPayField
+    2. ProcessVendorField        7. ProcessVndrBankField
+    3. ProcessVendorAddr         8. ProcessVendorCntctField
+    4. ProcessVendorAddrPhn      9. ProcessVndrCntctPhn
+    5. ProcessVendorLocField
+  Do not copy errorHandler or vendor_intfc.
+#####################################################################*/
+
+
+
+/*#####################################################################
+  END OF ORACLE FUNCTIONS
+#####################################################################*/
+
+
+/* SG specific: field functions for the extra collections, same rule
+   as Oracle's: keys are not set here, other fields are set (an empty
+   value clears the field). */
+Function SG_ProcessVendorWthdField(&FIELDNAME, &VALUE)
+   If &FLD.IsKey Then
+      &FV = "";
+   Else
+      &FV = &VALUE;
+   End-If;
+   If All(&FV) Or
+         (None(&FV) And
+            Not &FLD.IsKey) Then
+      &oVendorWthd.SetPropertyByName(&FIELDNAME, &FV);
+   End-If;
+End-Function;
+
+Function SG_ProcessVendorWthdJurField(&FIELDNAME, &VALUE)
+   If &FLD.IsKey Then
+      &FV = "";
+   Else
+      &FV = &VALUE;
+   End-If;
+   If All(&FV) Or
+         (None(&FV) And
+            Not &FLD.IsKey) Then
+      &oVendorWthdJur.SetPropertyByName(&FIELDNAME, &FV);
+   End-If;
+End-Function;
+
+Function SG_ProcessIdNbrsField(&FIELDNAME, &VALUE)
+   If &FLD.IsKey Then
+      &FV = "";
+   Else
+      &FV = &VALUE;
+   End-If;
+   If All(&FV) Or
+         (None(&FV) And
+            Not &FLD.IsKey) Then
+      &oVendorIdNbrs.SetPropertyByName(&FIELDNAME, &FV);
+   End-If;
+End-Function;
+
+Function SG_ProcessVatRgstrnField(&FIELDNAME, &VALUE)
+   If &FLD.IsKey Then
+      &FV = "";
+   Else
+      &FV = &VALUE;
+   End-If;
+   If All(&FV) Or
+         (None(&FV) And
+            Not &FLD.IsKey) Then
+      &oVndrVatRgstrn.SetPropertyByName(&FIELDNAME, &FV);
+   End-If;
+End-Function;
+
+Function SG_ProcessGovSrcField(&FIELDNAME, &VALUE)
+   If &FLD.IsKey Then
+      &FV = "";
+   Else
+      &FV = &VALUE;
+   End-If;
+   If All(&FV) Or
+         (None(&FV) And
+            Not &FLD.IsKey) Then
+      &oVndrGovSrc.SetPropertyByName(&FIELDNAME, &FV);
+   End-If;
+End-Function;
+
+Function SG_ProcessGovCertField(&FIELDNAME, &VALUE)
+   If &FLD.IsKey Then
+      &FV = "";
+   Else
+      &FV = &VALUE;
+   End-If;
+   If All(&FV) Or
+         (None(&FV) And
+            Not &FLD.IsKey) Then
+      &oVndrGovCert.SetPropertyByName(&FIELDNAME, &FV);
+   End-If;
+End-Function;
+
+Function SG_ProcessIndClField(&FIELDNAME, &VALUE)
+   If &FLD.IsKey Then
+      &FV = "";
+   Else
+      &FV = &VALUE;
+   End-If;
+   If All(&FV) Or
+         (None(&FV) And
+            Not &FLD.IsKey) Then
+      &oVndrHdrIndCl.SetPropertyByName(&FIELDNAME, &FV);
+   End-If;
+End-Function;
+
+
+/*=====================================================================
+  SG_vendor_intfc: loads the one supplier in the message.
+  Returns True when saved, False when errors were found (nothing
+  saved, see &SG_FULLLOG).
+=====================================================================*/
+Function SG_vendor_intfc(&msg As Message) Returns boolean
+   Local Rowset &MSG_Rowset;
+   Local Rowset &MSG_VAS_RS, &MSG_VA_RS, &MSG_VAP_RS;
+   Local Rowset &MSG_VLS_RS, &MSG_VL_RS, &MSG_VP_RS, &MSG_VBA_RS, &MSG_VW_RS, &MSG_VWJ_RS;
+   Local Rowset &MSG_VCS_RS, &MSG_VC_RS, &MSG_VCP_RS;
+   Local Rowset &MSG_VID_RS, &MSG_VAT_RS, &MSG_VGS_RS, &MSG_VGC_RS, &MSG_VIC_RS;
+   Local Record &MSG_VENDOR_REC;
+   Local Record &MSG_VAS_REC, &MSG_VA_REC, &MSG_VAP_REC;
+   Local Record &MSG_VLS_REC, &MSG_VL_REC, &MSG_VP_REC, &MSG_VBA_REC, &MSG_VW_REC, &MSG_VWJ_REC;
+   Local Record &MSG_VCS_REC, &MSG_VC_REC, &MSG_VCP_REC;
+   Local Record &MSG_VID_REC, &MSG_VAT_REC, &MSG_VGS_REC, &MSG_VGC_REC, &MSG_VIC_REC;
+   Local ApiObject &oVndrAddrScrolCollection, &oVendorAddrCollection, &oVendorAddrPhnCollection;
+   Local ApiObject &oVndrLocScrolCollection, &oVendorLocCollection, &oVendorPayCollection, &oVndrBankAcctCollection;
+   Local ApiObject &oVendorWthdCollection, &oVendorWthdJurCollection;
+   Local ApiObject &oVndrCntctScrCollection, &oVendorCntctCollection, &oVndrCntctPhnCollection;
+   Local ApiObject &oVendorIdNbrsCollection, &oVndrVatRgstrnCollection, &oVndrGovSrcCollection, &oVndrGovCertCollection, &oVndrHdrIndClCollection;
+   Local ApiObject &oVendorInvoice;
+   Local integer &f, &h, &i, &j, &k;
+   Local number &ADDRESS_SEQ_NUM, &CNTCT_SEQ_NUM, &BANK_ACCT_SEQ_NBR;
+   Local date &EFFDT;
+   Local string &VNDR_LOC, &PHONE_TYPE, &PHONE, &WFApproval, &Exists;
+   Local string &WTHD_ENTITY, &WTHD_TYPE, &WTHD_JUR_CD, &DEFAULT_CLASS;
+   Local string &STD_ID_NUM_QUAL, &COUNTRY, &CERTIF_SOURCE, &GOV_CLASS, &SIC_CD_QUAL, &SIC_CODE;
+   Local string &ciAcct, &ciIban, &fileAcct, &fileIban;
+   Local string &ctx, &ctxA, &ctxB, &ctxC;
+   Local boolean &Done, &BankOk;
+   Local boolean &VAS_NEW, &VA_NEW, &VLS_NEW, &VL_NEW, &VBA_NEW, &VCS_NEW, &VC_NEW, &VGS_NEW;
+
+   &SG_FULLLOG = "";
+   &SG_VERR = 0;
+   &ctx = "FILE";
+   &MSGNAME = &msg.Name;
+   &MSGVER = "VERSION_1";
+   &oVndrId = Null;
+
+   try
+      &MSG_Rowset = &msg.GetRowset();
+
+      /* SG specific: one supplier per file */
+      If &MSG_Rowset.ActiveRowCount <> 1 Then
+         throw CreateException(0, 0, "File must contain exactly one supplier, found " | &MSG_Rowset.ActiveRowCount);
+      End-If;
+      &MSG_VENDOR_REC = &MSG_Rowset.GetRow(1).GetRecord(Record.VENDOR);
+      &SG_SETID = &MSG_VENDOR_REC.SETID.Value;
+      &SG_VID = &MSG_VENDOR_REC.VENDOR_ID.Value;
+      &ctx = &SG_SETID | "/" | &SG_VID;
+      If None(&SG_SETID) Or
+            None(&SG_VID) Then
+         throw CreateException(0, 0, "SETID and VENDOR_ID are required");
+      End-If;
+
+      /* SG specific: only SetIDs configured for this interface */
+      If Not CUSTOBYBU(&SG_SETID) Then
+         throw CreateException(0, 0, "SetID " | &SG_SETID | " is not in scope for this interface");
+      End-If;
+
+      /* delivered: single payment suppliers are not processed */
+      If &MSG_VENDOR_REC.VENDOR_PERSISTENCE.Value = "S" Then
+         throw CreateException(0, 0, "Single payment supplier (VENDOR_PERSISTENCE S) is not processed");
+      End-If;
+
+      /* SG specific: minimum data check */
+      SG_PreValidate(&MSG_Rowset.GetRow(1), &ctx);
+      If &SG_VERR > 0 Then
+         throw CreateException(0, 0, "Minimum data check failed, supplier not processed");
+      End-If;
+
+      /* SG specific: add or update, decided from PS_VENDOR */
+      &Exists = "";
+      SQLExec("SELECT 'Y' FROM PS_VENDOR WHERE SETID = :1 AND VENDOR_ID = :2", &SG_SETID, &SG_VID, &Exists);
+      &SG_VNEW = (&Exists <> "Y");
+
+      rem ***** PSMessage Collection only *****;
+      %Session.PSMessagesMode = 1;
+      %Session.PSMessages.DeleteAll();
+
+      rem ***** Get the Component Interface *****;
+      &oVndrId = %Session.GetCompIntfc(CompIntfc.VNDR_ID);
+      If &oVndrId = Null Then
+         throw CreateException(0, 0, "Cannot open CI VNDR_ID (check CI security)");
+      End-If;
+      &oVndrId.InteractiveMode = False;
+      &oVndrId.GetHistoryItems = True;
+      &oVndrId.EditHistoryItems = True;
+
+      rem ***** Set Component Interface Get/Create Keys *****;
+      &oVndrId.SETID = &SG_SETID;
+      &oVndrId.VENDOR_ID = &SG_VID;
+      &oVndrId.VENDOR_PERSISTENCE = &MSG_VENDOR_REC.VENDOR_PERSISTENCE.Value;
+
+      If &SG_VNEW Then
+         If Not &oVndrId.Create() Then
+            SG_errorHandler(&ctx);
+            throw CreateException(0, 0, "Unable to Create Component Interface for the Add keys provided");
+         End-If;
+      Else
+         If Not &oVndrId.Get() Then
+            SG_errorHandler(&ctx);
+            throw CreateException(0, 0, "No rows exist for the specified keys. Failed to get the Component Interface");
+         End-If;
+      End-If;
+
+      rem ***** Get/Set Level 0 Field Properties *****;
+      /* delivered sets VAT_SW to N first. SG specific: only on add,
+         on update VAT_SW FieldChange asks a Yes/No question a CI
+         cannot answer (and would delete the VAT registrations) */
+      If &SG_VNEW Then
+         &oVndrId.SetPropertyByName("VAT_SW", "N");
+      End-If;
+      &WFApproval = "";
+      SQLExec("SELECT AP_WF_APPROVAL FROM PS_VENDOR_CONTROL WHERE SETID = :1", &SG_SETID, &WFApproval);
+      For &f = 1 To &MSG_VENDOR_REC.FieldCount
+         &FLD = &MSG_VENDOR_REC.GetField(&f);
+         &FN = &FLD.Name;
+         REM **** Bug 22293657 not set CREATED_DTTM when updating the vendor ****;
+         If (&FN <> "CREATED_DTTM" And
+               &FN <> "CREATED_BY_USER") Or
+               &SG_VNEW Then
+            If &FN <> "OFAC_STATUS" And
+                  &FN <> "OFAC_SKIP_VAL" Then
+               If IsFieldPublished("VENDOR", &FN) Then
+                  If &FLD.IsYesNo And
+                        None(&FLD.Value) Then
+                     &FLD.SetDefault();
+                     If None(&FLD.Value) Then
+                        &FLD.Value = "N";
+                     End-If;
+                  End-If;
+                  &FV = &FLD.Value;
+                  Evaluate &FN
+                  When = "SUPPAUDIT_FLG"
+                     Break;
+                  When = "VENDOR_STATUS"
+                     REM ***** Bug 22918207: only when work flow approval is off *****;
+                     If &WFApproval = "N" Then
+                        ProcessVendorField(&FN, &FV);
+                     End-If;
+                     Break;
+                  When = "VAT_SW"
+                     /* SG specific: VAT can be switched on, not off */
+                     If Not &SG_VNEW And
+                           &oVndrId.VAT_SW = "Y" And
+                           &FV = "N" Then
+                        SG_LogLine("E", &ctx | ".VAT_SW", "Switching VAT off is not allowed through the interface. It deletes all VAT registrations and must be done online in PeopleSoft.");
+                     Else
+                        ProcessVendorField(&FN, &FV);
+                     End-If;
+                     Break;
+                  When = "VENDOR_NAME_SHORT"
+                  When = "VNDR_NAME_SEQ_NUM"
+                     /* SG specific: keep the short name on update */
+                     If &SG_VNEW Then
+                        ProcessVendorField(&FN, &FV);
+                     End-If;
+                     Break;
+                  When-Other
+                     ProcessVendorField(&FN, &FV);
+                  End-Evaluate;
+                  SG_errorHandler(&ctx | "." | &FN);
+               End-If;
+            End-If;
+         End-If;
+      End-For;
+
+
+      rem ***** Set VNDR_ADDR_SCROL Collection -- Parent: PS_ROOT *****;
+      &oVndrAddrScrolCollection = &oVndrId.VNDR_ADDR_SCROL;
+      &MSG_VAS_RS = &MSG_Rowset.GetRow(1).GetRowset(Scroll.VNDR_ADDR_SCROL);
+      For &h = 1 To &MSG_VAS_RS.ActiveRowCount
+         &MSG_VAS_REC = &MSG_VAS_RS.GetRow(&h).GetRecord(Record.VNDR_ADDR_SCROL);
+         &ADDRESS_SEQ_NUM = &MSG_VAS_REC.ADDRESS_SEQ_NUM.Value;
+         If All(&ADDRESS_SEQ_NUM) Then
+            &ctxA = &ctx | ">ADDRESS " | &ADDRESS_SEQ_NUM;
+
+            /* SG specific: found = update, not found (or new supplier) = new row */
+            &oVndrAddrScrol = &oVndrAddrScrolCollection.ItemByKeys(&ADDRESS_SEQ_NUM);
+            &VAS_NEW = False;
+            If &oVndrAddrScrol = Null Or &SG_VNEW Then
+               &VAS_NEW = True;
+               %Session.PSMessages.DeleteAll();
+               /* delivered: Insert new row on add */
+               If &oVndrAddrScrolCollection.Count = 1 And
+                     &h = 1 And
+                     &SG_VNEW Then
+                  &oVndrAddrScrol = &oVndrAddrScrolCollection.Item(1);
+               Else
+                  &oVndrAddrScrol = &oVndrAddrScrolCollection.InsertItem(1);
+               End-If;
+               /* SG specific: use the file's number when it differs */
+               If &oVndrAddrScrol.ADDRESS_SEQ_NUM <> &ADDRESS_SEQ_NUM Then
+                  &oVndrAddrScrol.ADDRESS_SEQ_NUM = &ADDRESS_SEQ_NUM;
+                  SG_errorHandler(&ctxA);
+               End-If;
+            End-If;
+
+            For &f = 1 To &MSG_VAS_REC.FieldCount
+               &FLD = &MSG_VAS_REC.GetField(&f);
+               If Not &FLD.IsKey Then
+                  If &FLD.IsYesNo And
+                        None(&FLD.Value) Then
+                     &FLD.SetDefault();
+                     If None(&FLD.Value) Then
+                        &FLD.Value = "N";
+                     End-If;
+                  End-If;
+                  &FV = &FLD.Value;
+                  &FN = &FLD.Name;
+                  &oVndrAddrScrol.SetPropertyByName(&FN, &FV);
+                  SG_errorHandler(&ctxA | "." | &FN);
+               End-If;
+            End-For;
+
+            rem *** Set VENDOR_ADDR Collection -- Parent: VNDR_ADDR_SCROL ***;
+            &oVendorAddrCollection = &oVndrAddrScrol.VENDOR_ADDR;
+            &MSG_VA_RS = &MSG_VAS_RS.GetRow(&h).GetRowset(Scroll.VENDOR_ADDR);
+            For &i = 1 To &MSG_VA_RS.ActiveRowCount
+               &MSG_VA_REC = &MSG_VA_RS.GetRow(&i).GetRecord(Record.VENDOR_ADDR);
+               &EFFDT = &MSG_VA_REC.EFFDT.Value;
+               If All(&EFFDT) Then
+                  &ctxB = &ctxA | ">EFFDT " | &EFFDT;
+
+                  /* SG specific: same EFFDT = correction, new EFFDT = new row */
+                  &oVendorAddr = &oVendorAddrCollection.ItemByKeys(&EFFDT);
+                  &VA_NEW = False;
+                  If &oVendorAddr = Null Or &SG_VNEW Then
+                     &VA_NEW = True;
+                     %Session.PSMessages.DeleteAll();
+                     If &oVendorAddrCollection.Count = 1 And
+                           &i = 1 And
+                           &VAS_NEW Then
+                        &oVendorAddr = &oVendorAddrCollection.Item(1);
+                     Else
+                        &oVendorAddr = &oVendorAddrCollection.InsertItem(1);
+                     End-If;
+                  End-If;
+
+                  For &f = 1 To &MSG_VA_REC.FieldCount
+                     &FLD = &MSG_VA_REC.GetField(&f);
+                     &FN = &FLD.Name;
+                     If IsFieldPublished("VENDOR_ADDR", &FN) Then
+                        If &FLD.IsYesNo And
+                              None(&FLD.Value) Then
+                           &FLD.SetDefault();
+                           If None(&FLD.Value) Then
+                              &FLD.Value = "N";
+                           End-If;
+                        End-If;
+                        &FV = &FLD.Value;
+                        ProcessVendorAddr(&FN, &FV);
+                        SG_errorHandler(&ctxB | "." | &FN);
+                     End-If;
+                  End-For;
+
+                  rem * Set VENDOR_ADDR_PHN Collection -- Parent: VENDOR_ADDR *;
+                  &oVendorAddrPhnCollection = &oVendorAddr.VENDOR_ADDR_PHN;
+                  /* delivered: clean up rows inserted from previously processed effdt */
+                  If &VA_NEW Then
+                     &Done = False;
+                     Repeat
+                        &oVendorAddrPhn = &oVendorAddrPhnCollection.Item(1);
+                        &PHONE_TYPE = &oVendorAddrPhn.PHONE_TYPE;
+                        &PHONE = &oVendorAddrPhn.PHONE;
+                        If All(&PHONE_TYPE, &PHONE) Then
+                           &oVendorAddrPhnCollection.DeleteItem(1);
+                        Else
+                           &Done = True;
+                        End-If;
+                     Until &Done;
+                  End-If;
+
+                  &MSG_VAP_RS = &MSG_VA_RS.GetRow(&i).GetRowset(Scroll.VENDOR_ADDR_PHN);
+                  For &j = 1 To &MSG_VAP_RS.ActiveRowCount
+                     &MSG_VAP_REC = &MSG_VAP_RS.GetRow(&j).GetRecord(Record.VENDOR_ADDR_PHN);
+                     &PHONE_TYPE = &MSG_VAP_REC.PHONE_TYPE.Value;
+                     If All(&PHONE_TYPE) Then
+                        &ctxC = &ctxB | ">PHONE " | &PHONE_TYPE;
+                        &oVendorAddrPhn = &oVendorAddrPhnCollection.ItemByKeys(&PHONE_TYPE);
+                        If &oVendorAddrPhn = Null Or &SG_VNEW Then
+                           %Session.PSMessages.DeleteAll();
+                           If &oVendorAddrPhnCollection.Count = 1 And
+                                 &j = 1 Then
+                              &oVendorAddrPhn = &oVendorAddrPhnCollection.Item(1);
+                           Else
+                              &oVendorAddrPhn = &oVendorAddrPhnCollection.InsertItem(1);
+                           End-If;
+                        End-If;
+                        For &k = 1 To &MSG_VAP_REC.FieldCount
+                           &FLD = &MSG_VAP_REC.GetField(&k);
+                           &FN = &FLD.Name;
+                           If IsFieldPublished("VENDOR_ADDR_PHN", &FN) Then
+                              If &FLD.IsYesNo And
+                                    None(&FLD.Value) Then
+                                 &FLD.SetDefault();
+                                 If None(&FLD.Value) Then
+                                    &FLD.Value = "N";
+                                 End-If;
+                              End-If;
+                              &FV = &FLD.Value;
+                              ProcessVendorAddrPhn(&FN, &FV);
+                              SG_errorHandler(&ctxC | "." | &FN);
+                           End-If;
+                        End-For;
+                     End-If;
+                  End-For;
+               End-If;
+            End-For;
+         End-If;
+      End-For;
+
+
+      rem ***** Set VNDR_LOC_SCROL Collection -- Parent: PS_ROOT *****;
+      &oVndrLocScrolCollection = &oVndrId.VNDR_LOC_SCROL;
+      &MSG_VLS_RS = &MSG_Rowset.GetRow(1).GetRowset(Scroll.VNDR_LOC_SCROL);
+      For &h = 1 To &MSG_VLS_RS.ActiveRowCount
+         &MSG_VLS_REC = &MSG_VLS_RS.GetRow(&h).GetRecord(Record.VNDR_LOC_SCROL);
+         &VNDR_LOC = &MSG_VLS_REC.VNDR_LOC.Value;
+         If All(&VNDR_LOC) Then
+            &ctxA = &ctx | ">LOC " | &VNDR_LOC;
+
+            &oVndrLocScrol = &oVndrLocScrolCollection.ItemByKeys(&VNDR_LOC);
+            &VLS_NEW = False;
+            If &oVndrLocScrol = Null Or &SG_VNEW Then
+               &VLS_NEW = True;
+               %Session.PSMessages.DeleteAll();
+               If &oVndrLocScrolCollection.Count = 1 And
+                     &h = 1 And
+                     &SG_VNEW Then
+                  &oVndrLocScrol = &oVndrLocScrolCollection.Item(1);
+               Else
+                  &oVndrLocScrol = &oVndrLocScrolCollection.InsertItem(1);
+               End-If;
+            End-If;
+
+            For &f = 1 To &MSG_VLS_REC.FieldCount
+               &FLD = &MSG_VLS_REC.GetField(&f);
+               &FN = &FLD.Name;
+               If Not &FLD.IsKey Or
+                     &FN = "VNDR_LOC" Then
+                  If &FLD.IsYesNo And
+                        None(&FLD.Value) Then
+                     &FLD.SetDefault();
+                     If None(&FLD.Value) Then
+                        &FLD.Value = "N";
+                     End-If;
+                  End-If;
+                  &FV = &FLD.Value;
+                  &oVndrLocScrol.SetPropertyByName(&FN, &FV);
+                  SG_errorHandler(&ctxA | "." | &FN);
+               End-If;
+            End-For;
+
+            rem ***** Set VENDOR_LOC Collection -- Parent: VNDR_LOC_SCROL *****;
+            &oVendorLocCollection = &oVndrLocScrol.VENDOR_LOC;
+            &MSG_VL_RS = &MSG_VLS_RS.GetRow(&h).GetRowset(Scroll.VENDOR_LOC);
+            For &i = 1 To &MSG_VL_RS.ActiveRowCount
+               &MSG_VL_REC = &MSG_VL_RS.GetRow(&i).GetRecord(Record.VENDOR_LOC);
+               &EFFDT = &MSG_VL_REC.EFFDT.Value;
+               If All(&EFFDT) Then
+                  &ctxB = &ctxA | ">EFFDT " | &EFFDT;
+
+                  /* SG specific: same EFFDT = correction, new EFFDT = new row
+                     (copy of the current row with its children) */
+                  &oVendorLoc = &oVendorLocCollection.ItemByKeys(&EFFDT);
+                  &VL_NEW = False;
+                  If &oVendorLoc = Null Or &SG_VNEW Then
+                     &VL_NEW = True;
+                     %Session.PSMessages.DeleteAll();
+                     If &oVendorLocCollection.Count = 1 And
+                           &i = 1 And
+                           &VLS_NEW Then
+                        &oVendorLoc = &oVendorLocCollection.Item(1);
+                     Else
+                        &oVendorLoc = &oVendorLocCollection.InsertItem(1);
+                     End-If;
+                  End-If;
+
+                  For &f = 1 To &MSG_VL_REC.FieldCount
+                     &FLD = &MSG_VL_REC.GetField(&f);
+                     &FN = &FLD.Name;
+                     If IsFieldPublished("VENDOR_LOC", &FN) Then
+                        If &FLD.IsYesNo And
+                              None(&FLD.Value) Then
+                           &FLD.SetDefault();
+                           If None(&FLD.Value) Then
+                              &FLD.Value = "N";
+                           End-If;
+                        End-If;
+                        &FV = &FLD.Value;
+                        ProcessVendorLocField(&FN, &FV);
+                        SG_errorHandler(&ctxB | "." | &FN);
+                     End-If;
+                  End-For;
+
+                  rem ***** Set VENDOR_PAY Collection -- Parent: VENDOR_LOC *****;
+                  &oVendorPayCollection = &oVendorLoc.VENDOR_PAY;
+                  &MSG_VP_RS = &MSG_VL_RS.GetRow(&i).GetRowset(Scroll.VENDOR_PAY);
+                  For &j = 1 To &MSG_VP_RS.ActiveRowCount
+                     &MSG_VP_REC = &MSG_VP_RS.GetRow(&j).GetRecord(Record.VENDOR_PAY);
+                     If All(&MSG_VP_REC.SEQ_NUM.Value) Then
+                        &ctxC = &ctxB | ">PAYMENT";
+                        /* delivered: only one row exists, all actions get this row */
+                        &oVendorPay = &oVendorPayCollection.Item(1);
+                        For &f = 1 To &MSG_VP_REC.FieldCount
+                           &FLD = &MSG_VP_REC.GetField(&f);
+                           &FN = &FLD.Name;
+                           If IsFieldPublished("VENDOR_PAY", &FN) And
+                                 Not &FLD.IsKey Then
+                              If &FLD.IsYesNo And
+                                    None(&FLD.Value) Then
+                                 &FLD.SetDefault();
+                                 If None(&FLD.Value) Then
+                                    &FLD.Value = "N";
+                                 End-If;
+                              End-If;
+                              &FV = &FLD.Value;
+                              ProcessVendorPayField(&FN, &FV);
+                              SG_errorHandler(&ctxC | "." | &FN);
+                           End-If;
+                        End-For;
+                     End-If;
+                  End-For;
+
+                  rem ***** Set VNDR_BANK_ACCT Collection -- Parent: VENDOR_LOC *****;
+                  &oVndrBankAcctCollection = &oVendorLoc.VNDR_BANK_ACCT;
+                  &MSG_VBA_RS = &MSG_VL_RS.GetRow(&i).GetRowset(Scroll.VNDR_BANK_ACCT);
+                  For &j = 1 To &MSG_VBA_RS.ActiveRowCount
+                     &MSG_VBA_REC = &MSG_VBA_RS.GetRow(&j).GetRecord(Record.VNDR_BANK_ACCT);
+                     &BANK_ACCT_SEQ_NBR = &MSG_VBA_REC.BANK_ACCT_SEQ_NBR.Value;
+                     If All(&BANK_ACCT_SEQ_NBR) Then
+                        &ctxC = &ctxB | ">BANK " | &BANK_ACCT_SEQ_NBR;
+                        &BankOk = True;
+
+                        /* delivered: explicit key approach, all 5 keys */
+                        &oVndrBankAcct = &oVndrBankAcctCollection.ItemByKeys(&SG_SETID, &SG_VID, &VNDR_LOC, &EFFDT, &BANK_ACCT_SEQ_NBR);
+                        &VBA_NEW = False;
+                        If &oVndrBankAcct = Null Or &SG_VNEW Then
+                           &VBA_NEW = True;
+                           %Session.PSMessages.DeleteAll();
+                           If &oVndrBankAcctCollection.Count = 1 And
+                                 &j = 1 And
+                                 &VL_NEW Then
+                              &oVndrBankAcct = &oVndrBankAcctCollection.Item(1);
+                           Else
+                              &oVndrBankAcct = &oVndrBankAcctCollection.InsertItem(1);
+                           End-If;
+                        Else
+                           /* SG specific: an existing bank account may not change */
+                           &ciAcct = &oVndrBankAcct.BANK_ACCOUNT_NUM;
+                           &ciIban = &oVndrBankAcct.IBAN_ID;
+                           &fileAcct = &MSG_VBA_REC.BANK_ACCOUNT_NUM.Value;
+                           &fileIban = &MSG_VBA_REC.IBAN_ID.Value;
+                           If All(&ciAcct, &fileAcct) And
+                                 &ciAcct <> &fileAcct Then
+                              SG_LogLine("E", &ctxC, "Account number differs from existing account. Send a new BANK_ACCT_SEQ_NBR.");
+                              &BankOk = False;
+                           End-If;
+                           If All(&ciIban, &fileIban) And
+                                 &ciIban <> &fileIban Then
+                              SG_LogLine("E", &ctxC, "IBAN differs from existing account. Send a new BANK_ACCT_SEQ_NBR.");
+                              &BankOk = False;
+                           End-If;
+                        End-If;
+
+                        If &BankOk Then
+                           /* delivered: Country first, Bank_ID validation is done off country */
+                           If IsFieldPublished("VNDR_BANK_ACCT", "COUNTRY") Then
+                              &FLD = &MSG_VBA_REC.COUNTRY;
+                              ProcessVndrBankField("COUNTRY", &MSG_VBA_REC.COUNTRY.Value);
+                              SG_errorHandler(&ctxC | ".COUNTRY");
+                           End-If;
+                           For &f = 1 To &MSG_VBA_REC.FieldCount
+                              &FLD = &MSG_VBA_REC.GetField(&f);
+                              &FN = &FLD.Name;
+                              If &FN <> "COUNTRY" Then
+                                 If IsFieldPublished("VNDR_BANK_ACCT", &FN) Then
+                                    If &FLD.IsYesNo And
+                                          None(&FLD.Value) Then
+                                       &FLD.SetDefault();
+                                       If None(&FLD.Value) Then
+                                          &FLD.Value = "N";
+                                       End-If;
+                                    End-If;
+                                    &FV = &FLD.Value;
+                                    ProcessVndrBankField(&FN, &FV);
+                                    SG_errorHandler(&ctxC | "." | &FN);
+                                 End-If;
+                              End-If;
+                           End-For;
+                           /* SG specific: new account on an existing supplier */
+                           If &VBA_NEW And
+                                 Not &SG_VNEW Then
+                              SG_LogLine("W", &ctxC, "New bank account on existing supplier, review before payment");
+                           End-If;
+                        End-If;
+                     End-If;
+                  End-For;
+
+                  rem ***** SG specific: VENDOR_WTHD Collection -- Parent: VENDOR_LOC *****;
+                  &oVendorWthdCollection = &oVendorLoc.VENDOR_WTHD;
+                  &MSG_VW_RS = &MSG_VL_RS.GetRow(&i).GetRowset(Scroll.VENDOR_WTHD);
+                  For &j = 1 To &MSG_VW_RS.ActiveRowCount
+                     &MSG_VW_REC = &MSG_VW_RS.GetRow(&j).GetRecord(Record.VENDOR_WTHD);
+                     &WTHD_ENTITY = &MSG_VW_REC.WTHD_ENTITY.Value;
+                     If All(&WTHD_ENTITY) Then
+                        &ctxC = &ctxB | ">WTHD " | &WTHD_ENTITY;
+                        &oVendorWthd = &oVendorWthdCollection.ItemByKeys(&WTHD_ENTITY);
+                        If &oVendorWthd = Null Or &SG_VNEW Then
+                           %Session.PSMessages.DeleteAll();
+                           If &oVendorWthdCollection.Count = 1 And
+                                 &j = 1 And
+                                 &VL_NEW Then
+                              &oVendorWthd = &oVendorWthdCollection.Item(1);
+                           Else
+                              &oVendorWthd = &oVendorWthdCollection.InsertItem(1);
+                           End-If;
+                           &oVendorWthd.WTHD_ENTITY = &WTHD_ENTITY;
+                           SG_errorHandler(&ctxC);
+                        End-If;
+                        For &f = 1 To &MSG_VW_REC.FieldCount
+                           &FLD = &MSG_VW_REC.GetField(&f);
+                           &FN = &FLD.Name;
+                           If IsFieldPublished("VENDOR_WTHD", &FN) Then
+                              If &FLD.IsYesNo And
+                                    None(&FLD.Value) Then
+                                 &FLD.SetDefault();
+                                 If None(&FLD.Value) Then
+                                    &FLD.Value = "N";
+                                 End-If;
+                              End-If;
+                              &FV = &FLD.Value;
+                              SG_ProcessVendorWthdField(&FN, &FV);
+                              SG_errorHandler(&ctxC | "." | &FN);
+                           End-If;
+                        End-For;
+                     End-If;
+                  End-For;
+
+                  rem ***** SG specific: VENDOR_WTHD_JUR Collection -- Parent: VENDOR_LOC *****;
+                  &oVendorWthdJurCollection = &oVendorLoc.VENDOR_WTHD_JUR;
+                  &MSG_VWJ_RS = &MSG_VL_RS.GetRow(&i).GetRowset(Scroll.VENDOR_WTHD_JUR);
+                  For &j = 1 To &MSG_VWJ_RS.ActiveRowCount
+                     &MSG_VWJ_REC = &MSG_VWJ_RS.GetRow(&j).GetRecord(Record.VENDOR_WTHD_JUR);
+                     &WTHD_ENTITY = &MSG_VWJ_REC.WTHD_ENTITY.Value;
+                     &WTHD_TYPE = &MSG_VWJ_REC.WTHD_TYPE.Value;
+                     &WTHD_JUR_CD = &MSG_VWJ_REC.WTHD_JUR_CD.Value;
+                     &DEFAULT_CLASS = &MSG_VWJ_REC.DEFAULT_CLASS.Value;
+                     If All(&WTHD_ENTITY, &WTHD_TYPE, &WTHD_JUR_CD, &DEFAULT_CLASS) Then
+                        &ctxC = &ctxB | ">WTHD JUR " | &WTHD_ENTITY | " " | &WTHD_TYPE | " " | &WTHD_JUR_CD | " " | &DEFAULT_CLASS;
+                        &oVendorWthdJur = &oVendorWthdJurCollection.ItemByKeys(&WTHD_ENTITY, &WTHD_TYPE, &WTHD_JUR_CD, &DEFAULT_CLASS);
+                        If &oVendorWthdJur = Null Or &SG_VNEW Then
+                           %Session.PSMessages.DeleteAll();
+                           If &oVendorWthdJurCollection.Count = 1 And
+                                 &j = 1 And
+                                 &VL_NEW Then
+                              &oVendorWthdJur = &oVendorWthdJurCollection.Item(1);
+                           Else
+                              &oVendorWthdJur = &oVendorWthdJurCollection.InsertItem(1);
+                           End-If;
+                           &oVendorWthdJur.WTHD_ENTITY = &WTHD_ENTITY;
+                           &oVendorWthdJur.WTHD_TYPE = &WTHD_TYPE;
+                           &oVendorWthdJur.WTHD_JUR_CD = &WTHD_JUR_CD;
+                           &oVendorWthdJur.DEFAULT_CLASS = &DEFAULT_CLASS;
+                           SG_errorHandler(&ctxC);
+                        End-If;
+                        For &f = 1 To &MSG_VWJ_REC.FieldCount
+                           &FLD = &MSG_VWJ_REC.GetField(&f);
+                           &FN = &FLD.Name;
+                           If IsFieldPublished("VENDOR_WTHD_JUR", &FN) Then
+                              If &FLD.IsYesNo And
+                                    None(&FLD.Value) Then
+                                 &FLD.SetDefault();
+                                 If None(&FLD.Value) Then
+                                    &FLD.Value = "N";
+                                 End-If;
+                              End-If;
+                              &FV = &FLD.Value;
+                              SG_ProcessVendorWthdJurField(&FN, &FV);
+                              SG_errorHandler(&ctxC | "." | &FN);
+                           End-If;
+                        End-For;
+                     End-If;
+                  End-For;
+               End-If;
+            End-For;
+         End-If;
+      End-For;
+
+
+      rem ***** Set VNDR_CNTCT_SCR Collection -- Parent: PS_ROOT *****;
+      &oVndrCntctScrCollection = &oVndrId.VNDR_CNTCT_SCR;
+      &MSG_VCS_RS = &MSG_Rowset.GetRow(1).GetRowset(Scroll.VNDR_CNTCT_SCR);
+      For &h = 1 To &MSG_VCS_RS.ActiveRowCount
+         &MSG_VCS_REC = &MSG_VCS_RS.GetRow(&h).GetRecord(Record.VNDR_CNTCT_SCR);
+         &CNTCT_SEQ_NUM = &MSG_VCS_REC.CNTCT_SEQ_NUM.Value;
+         If All(&CNTCT_SEQ_NUM) Then
+            &ctxA = &ctx | ">CONTACT " | &CNTCT_SEQ_NUM;
+
+            &oVndrCntctScr = &oVndrCntctScrCollection.ItemByKeys(&CNTCT_SEQ_NUM);
+            &VCS_NEW = False;
+            If &oVndrCntctScr = Null Or &SG_VNEW Then
+               &VCS_NEW = True;
+               %Session.PSMessages.DeleteAll();
+               If &oVndrCntctScrCollection.Count = 1 And
+                     &h = 1 And
+                     &CNTCT_SEQ_NUM = 1 Then
+                  &oVndrCntctScr = &oVndrCntctScrCollection.Item(1);
+               Else
+                  &oVndrCntctScr = &oVndrCntctScrCollection.InsertItem(1);
+               End-If;
+               /* SG specific: use the file's number when it differs */
+               If &oVndrCntctScr.CNTCT_SEQ_NUM <> &CNTCT_SEQ_NUM Then
+                  &oVndrCntctScr.CNTCT_SEQ_NUM = &CNTCT_SEQ_NUM;
+                  SG_errorHandler(&ctxA);
+               End-If;
+            End-If;
+
+            For &f = 1 To &MSG_VCS_REC.FieldCount
+               &FLD = &MSG_VCS_REC.GetField(&f);
+               If Not &FLD.IsKey Then
+                  If &FLD.IsYesNo And
+                        None(&FLD.Value) Then
+                     &FLD.SetDefault();
+                     If None(&FLD.Value) Then
+                        &FLD.Value = "N";
+                     End-If;
+                  End-If;
+                  &FV = &FLD.Value;
+                  &FN = &FLD.Name;
+                  &oVndrCntctScr.SetPropertyByName(&FN, &FV);
+                  SG_errorHandler(&ctxA | "." | &FN);
+               End-If;
+            End-For;
+
+            rem ***** Set VENDOR_CNTCT Collection -- Parent: VNDR_CNTCT_SCR *****;
+            &oVendorCntctCollection = &oVndrCntctScr.VENDOR_CNTCT;
+            &MSG_VC_RS = &MSG_VCS_RS.GetRow(&h).GetRowset(Scroll.VENDOR_CNTCT);
+            For &i = 1 To &MSG_VC_RS.ActiveRowCount
+               &MSG_VC_REC = &MSG_VC_RS.GetRow(&i).GetRecord(Record.VENDOR_CNTCT);
+               &EFFDT = &MSG_VC_REC.EFFDT.Value;
+               If All(&EFFDT) Then
+                  &ctxB = &ctxA | ">EFFDT " | &EFFDT;
+
+                  &oVendorCntct = &oVendorCntctCollection.ItemByKeys(&EFFDT);
+                  &VC_NEW = False;
+                  If &oVendorCntct = Null Or &SG_VNEW Then
+                     &VC_NEW = True;
+                     %Session.PSMessages.DeleteAll();
+                     If &oVendorCntctCollection.Count = 1 And
+                           &i = 1 And
+                           &VCS_NEW Then
+                        &oVendorCntct = &oVendorCntctCollection.Item(1);
+                     Else
+                        &oVendorCntct = &oVendorCntctCollection.InsertItem(1);
+                     End-If;
+                  End-If;
+
+                  For &f = 1 To &MSG_VC_REC.FieldCount
+                     &FLD = &MSG_VC_REC.GetField(&f);
+                     &FN = &FLD.Name;
+                     If IsFieldPublished("VENDOR_CNTCT", &FN) Then
+                        If &FLD.IsYesNo And
+                              None(&FLD.Value) Then
+                           &FLD.SetDefault();
+                           If None(&FLD.Value) Then
+                              &FLD.Value = "N";
+                           End-If;
+                        End-If;
+                        &FV = &FLD.Value;
+                        ProcessVendorCntctField(&FN, &FV);
+                        SG_errorHandler(&ctxB | "." | &FN);
+                     End-If;
+                  End-For;
+
+                  rem ***** Set VNDR_CNTCT_PHN Collection -- Parent: VENDOR_CNTCT *****;
+                  &oVndrCntctPhnCollection = &oVendorCntct.VNDR_CNTCT_PHN;
+                  /* delivered: clean up rows inserted from previously processed effdt */
+                  If &VC_NEW Then
+                     &Done = False;
+                     Repeat
+                        &oVndrCntctPhn = &oVndrCntctPhnCollection.Item(1);
+                        &PHONE_TYPE = &oVndrCntctPhn.PHONE_TYPE;
+                        &PHONE = &oVndrCntctPhn.PHONE;
+                        If All(&PHONE_TYPE, &PHONE) Then
+                           &oVndrCntctPhnCollection.DeleteItem(1);
+                        Else
+                           &Done = True;
+                        End-If;
+                     Until &Done;
+                  End-If;
+
+                  &MSG_VCP_RS = &MSG_VC_RS.GetRow(&i).GetRowset(Scroll.VNDR_CNTCT_PHN);
+                  For &j = 1 To &MSG_VCP_RS.ActiveRowCount
+                     &MSG_VCP_REC = &MSG_VCP_RS.GetRow(&j).GetRecord(Record.VNDR_CNTCT_PHN);
+                     &PHONE_TYPE = &MSG_VCP_REC.PHONE_TYPE.Value;
+                     If All(&PHONE_TYPE) Then
+                        &ctxC = &ctxB | ">PHONE " | &PHONE_TYPE;
+                        &oVndrCntctPhn = &oVndrCntctPhnCollection.ItemByKeys(&PHONE_TYPE);
+                        If &oVndrCntctPhn = Null Or &SG_VNEW Then
+                           %Session.PSMessages.DeleteAll();
+                           If &oVndrCntctPhnCollection.Count = 1 And
+                                 &j = 1 Then
+                              &oVndrCntctPhn = &oVndrCntctPhnCollection.Item(1);
+                           Else
+                              &oVndrCntctPhn = &oVndrCntctPhnCollection.InsertItem(1);
+                           End-If;
+                        End-If;
+                        For &k = 1 To &MSG_VCP_REC.FieldCount
+                           &FLD = &MSG_VCP_REC.GetField(&k);
+                           &FN = &FLD.Name;
+                           If IsFieldPublished("VNDR_CNTCT_PHN", &FN) Then
+                              If &FLD.IsYesNo And
+                                    None(&FLD.Value) Then
+                                 &FLD.SetDefault();
+                                 If None(&FLD.Value) Then
+                                    &FLD.Value = "N";
+                                 End-If;
+                              End-If;
+                              &FV = &FLD.Value;
+                              ProcessVndrCntctPhn(&FN, &FV);
+                              SG_errorHandler(&ctxC | "." | &FN);
+                           End-If;
+                        End-For;
+                     End-If;
+                  End-For;
+               End-If;
+            End-For;
+         End-If;
+      End-For;
+
+
+      rem ***** Set VENDOR_INVOICE Collection -- Parent: PS_ROOT *****;
+      /* delivered: defaults on add only, file rows not used */
+      If &SG_VNEW Then
+         &oVendorInvoice = &oVndrId.VENDOR_INVOICE.Item(1);
+         &oVendorInvoice.EFFDT = %Date;
+         &oVendorInvoice.EFF_STATUS = "A";
+         &oVendorInvoice.DUP_INVOICE_IND = "D";
+         &oVendorInvoice.DUP_INVOICE_ACTION = "K";
+         &oVendorInvoice.DUP_INV_NUM_FLG = "N";
+         &oVendorInvoice.DUP_INV_VENDOR_NUM = "N";
+         &oVendorInvoice.DUP_INV_GROSS_AMT = "N";
+         &oVendorInvoice.DUP_INV_DT = "N";
+         &oVendorInvoice.DUP_INV_BUS_UNIT = "N";
+         SG_errorHandler(&ctx | ">INVOICE");
+      End-If;
+
+
+      rem ***** SG specific: VENDOR_ID_NBRS Collection -- Parent: PS_ROOT *****;
+      &oVendorIdNbrsCollection = &oVndrId.VENDOR_ID_NBRS;
+      &MSG_VID_RS = &MSG_Rowset.GetRow(1).GetRowset(Scroll.VENDOR_ID_NBRS);
+      For &h = 1 To &MSG_VID_RS.ActiveRowCount
+         &MSG_VID_REC = &MSG_VID_RS.GetRow(&h).GetRecord(Record.VENDOR_ID_NBRS);
+         &STD_ID_NUM_QUAL = &MSG_VID_REC.STD_ID_NUM_QUAL.Value;
+         If All(&STD_ID_NUM_QUAL) Then
+            &ctxA = &ctx | ">ID NBR " | &STD_ID_NUM_QUAL;
+            &oVendorIdNbrs = &oVendorIdNbrsCollection.ItemByKeys(&STD_ID_NUM_QUAL);
+            If &oVendorIdNbrs = Null Or &SG_VNEW Then
+               %Session.PSMessages.DeleteAll();
+               If &oVendorIdNbrsCollection.Count = 1 And
+                     &h = 1 And
+                     &SG_VNEW Then
+                  &oVendorIdNbrs = &oVendorIdNbrsCollection.Item(1);
+               Else
+                  &oVendorIdNbrs = &oVendorIdNbrsCollection.InsertItem(1);
+               End-If;
+               &oVendorIdNbrs.STD_ID_NUM_QUAL = &STD_ID_NUM_QUAL;
+               SG_errorHandler(&ctxA);
+            End-If;
+            For &f = 1 To &MSG_VID_REC.FieldCount
+               &FLD = &MSG_VID_REC.GetField(&f);
+               &FN = &FLD.Name;
+               If IsFieldPublished("VENDOR_ID_NBRS", &FN) Then
+                  If &FLD.IsYesNo And
+                        None(&FLD.Value) Then
+                     &FLD.SetDefault();
+                     If None(&FLD.Value) Then
+                        &FLD.Value = "N";
+                     End-If;
+                  End-If;
+                  &FV = &FLD.Value;
+                  SG_ProcessIdNbrsField(&FN, &FV);
+                  SG_errorHandler(&ctxA | "." | &FN);
+               End-If;
+            End-For;
+         End-If;
+      End-For;
+
+
+      rem ***** SG specific: VNDR_VAT_RGSTRN Collection -- Parent: PS_ROOT *****;
+      &oVndrVatRgstrnCollection = &oVndrId.VNDR_VAT_RGSTRN;
+      &MSG_VAT_RS = &MSG_Rowset.GetRow(1).GetRowset(Scroll.VNDR_VAT_RGSTRN);
+      For &h = 1 To &MSG_VAT_RS.ActiveRowCount
+         &MSG_VAT_REC = &MSG_VAT_RS.GetRow(&h).GetRecord(Record.VNDR_VAT_RGSTRN);
+         &COUNTRY = &MSG_VAT_REC.COUNTRY.Value;
+         If All(&COUNTRY) Then
+            &ctxA = &ctx | ">VAT " | &COUNTRY;
+            &oVndrVatRgstrn = &oVndrVatRgstrnCollection.ItemByKeys(&COUNTRY);
+            If &oVndrVatRgstrn = Null Or &SG_VNEW Then
+               %Session.PSMessages.DeleteAll();
+               If &oVndrVatRgstrnCollection.Count = 1 And
+                     &h = 1 And
+                     &SG_VNEW Then
+                  &oVndrVatRgstrn = &oVndrVatRgstrnCollection.Item(1);
+               Else
+                  &oVndrVatRgstrn = &oVndrVatRgstrnCollection.InsertItem(1);
+               End-If;
+               &oVndrVatRgstrn.COUNTRY = &COUNTRY;
+               SG_errorHandler(&ctxA);
+            End-If;
+            For &f = 1 To &MSG_VAT_REC.FieldCount
+               &FLD = &MSG_VAT_REC.GetField(&f);
+               &FN = &FLD.Name;
+               If IsFieldPublished("VNDR_VAT_RGSTRN", &FN) Then
+                  If &FLD.IsYesNo And
+                        None(&FLD.Value) Then
+                     &FLD.SetDefault();
+                     If None(&FLD.Value) Then
+                        &FLD.Value = "N";
+                     End-If;
+                  End-If;
+                  &FV = &FLD.Value;
+                  SG_ProcessVatRgstrnField(&FN, &FV);
+                  SG_errorHandler(&ctxA | "." | &FN);
+               End-If;
+            End-For;
+         End-If;
+      End-For;
+
+
+      rem ***** SG specific: VNDR_GOV_SRC Collection -- Parent: PS_ROOT *****;
+      &oVndrGovSrcCollection = &oVndrId.VNDR_GOV_SRC;
+      &MSG_VGS_RS = &MSG_Rowset.GetRow(1).GetRowset(Scroll.VNDR_GOV_SRC);
+      For &h = 1 To &MSG_VGS_RS.ActiveRowCount
+         &MSG_VGS_REC = &MSG_VGS_RS.GetRow(&h).GetRecord(Record.VNDR_GOV_SRC);
+         &CERTIF_SOURCE = &MSG_VGS_REC.CERTIF_SOURCE.Value;
+         If All(&CERTIF_SOURCE) Then
+            &ctxA = &ctx | ">CERT SOURCE " | &CERTIF_SOURCE;
+            &oVndrGovSrc = &oVndrGovSrcCollection.ItemByKeys(&CERTIF_SOURCE);
+            &VGS_NEW = False;
+            If &oVndrGovSrc = Null Or &SG_VNEW Then
+               &VGS_NEW = True;
+               %Session.PSMessages.DeleteAll();
+               If &oVndrGovSrcCollection.Count = 1 And
+                     &h = 1 And
+                     &SG_VNEW Then
+                  &oVndrGovSrc = &oVndrGovSrcCollection.Item(1);
+               Else
+                  &oVndrGovSrc = &oVndrGovSrcCollection.InsertItem(1);
+               End-If;
+               &oVndrGovSrc.CERTIF_SOURCE = &CERTIF_SOURCE;
+               SG_errorHandler(&ctxA);
+            End-If;
+            For &f = 1 To &MSG_VGS_REC.FieldCount
+               &FLD = &MSG_VGS_REC.GetField(&f);
+               &FN = &FLD.Name;
+               If IsFieldPublished("VNDR_GOV_SRC", &FN) Then
+                  If &FLD.IsYesNo And
+                        None(&FLD.Value) Then
+                     &FLD.SetDefault();
+                     If None(&FLD.Value) Then
+                        &FLD.Value = "N";
+                     End-If;
+                  End-If;
+                  &FV = &FLD.Value;
+                  SG_ProcessGovSrcField(&FN, &FV);
+                  SG_errorHandler(&ctxA | "." | &FN);
+               End-If;
+            End-For;
+
+            rem ***** SG specific: VNDR_GOV_CERT Collection -- Parent: VNDR_GOV_SRC *****;
+            &oVndrGovCertCollection = &oVndrGovSrc.VNDR_GOV_CERT;
+            &MSG_VGC_RS = &MSG_VGS_RS.GetRow(&h).GetRowset(Scroll.VNDR_GOV_CERT);
+            For &i = 1 To &MSG_VGC_RS.ActiveRowCount
+               &MSG_VGC_REC = &MSG_VGC_RS.GetRow(&i).GetRecord(Record.VNDR_GOV_CERT);
+               &GOV_CLASS = &MSG_VGC_REC.GOV_CLASS.Value;
+               &EFFDT = &MSG_VGC_REC.EFFDT.Value;
+               If All(&GOV_CLASS, &EFFDT) Then
+                  &ctxB = &ctxA | ">CERT " | &GOV_CLASS | " " | &EFFDT;
+                  &oVndrGovCert = &oVndrGovCertCollection.ItemByKeys(&GOV_CLASS, &EFFDT);
+                  If &oVndrGovCert = Null Or &SG_VNEW Then
+                     %Session.PSMessages.DeleteAll();
+                     If &oVndrGovCertCollection.Count = 1 And
+                           &i = 1 And
+                           &VGS_NEW Then
+                        &oVndrGovCert = &oVndrGovCertCollection.Item(1);
+                     Else
+                        &oVndrGovCert = &oVndrGovCertCollection.InsertItem(1);
+                     End-If;
+                     &oVndrGovCert.GOV_CLASS = &GOV_CLASS;
+                     &oVndrGovCert.EFFDT = &EFFDT;
+                     SG_errorHandler(&ctxB);
+                  End-If;
+                  For &f = 1 To &MSG_VGC_REC.FieldCount
+                     &FLD = &MSG_VGC_REC.GetField(&f);
+                     &FN = &FLD.Name;
+                     If IsFieldPublished("VNDR_GOV_CERT", &FN) Then
+                        If &FLD.IsYesNo And
+                              None(&FLD.Value) Then
+                           &FLD.SetDefault();
+                           If None(&FLD.Value) Then
+                              &FLD.Value = "N";
+                           End-If;
+                        End-If;
+                        &FV = &FLD.Value;
+                        SG_ProcessGovCertField(&FN, &FV);
+                        SG_errorHandler(&ctxB | "." | &FN);
+                     End-If;
+                  End-For;
+               End-If;
+            End-For;
+         End-If;
+      End-For;
+
+
+      rem ***** SG specific: VNDR_HDR_IND_CL Collection -- Parent: PS_ROOT *****;
+      &oVndrHdrIndClCollection = &oVndrId.VNDR_HDR_IND_CL;
+      &MSG_VIC_RS = &MSG_Rowset.GetRow(1).GetRowset(Scroll.VNDR_HDR_IND_CL);
+      For &h = 1 To &MSG_VIC_RS.ActiveRowCount
+         &MSG_VIC_REC = &MSG_VIC_RS.GetRow(&h).GetRecord(Record.VNDR_HDR_IND_CL);
+         &SIC_CD_QUAL = &MSG_VIC_REC.SIC_CD_QUAL.Value;
+         &SIC_CODE = &MSG_VIC_REC.SIC_CODE.Value;
+         If All(&SIC_CD_QUAL, &SIC_CODE) Then
+            &ctxA = &ctx | ">INDUSTRY " | &SIC_CD_QUAL | " " | &SIC_CODE;
+            &oVndrHdrIndCl = &oVndrHdrIndClCollection.ItemByKeys(&SIC_CD_QUAL, &SIC_CODE);
+            If &oVndrHdrIndCl = Null Or &SG_VNEW Then
+               %Session.PSMessages.DeleteAll();
+               If &oVndrHdrIndClCollection.Count = 1 And
+                     &h = 1 And
+                     &SG_VNEW Then
+                  &oVndrHdrIndCl = &oVndrHdrIndClCollection.Item(1);
+               Else
+                  &oVndrHdrIndCl = &oVndrHdrIndClCollection.InsertItem(1);
+               End-If;
+               &oVndrHdrIndCl.SIC_CD_QUAL = &SIC_CD_QUAL;
+               &oVndrHdrIndCl.SIC_CODE = &SIC_CODE;
+               SG_errorHandler(&ctxA);
+            End-If;
+            For &f = 1 To &MSG_VIC_REC.FieldCount
+               &FLD = &MSG_VIC_REC.GetField(&f);
+               &FN = &FLD.Name;
+               If IsFieldPublished("VNDR_HDR_IND_CL", &FN) Then
+                  If &FLD.IsYesNo And
+                        None(&FLD.Value) Then
+                     &FLD.SetDefault();
+                     If None(&FLD.Value) Then
+                        &FLD.Value = "N";
+                     End-If;
+                  End-If;
+                  &FV = &FLD.Value;
+                  SG_ProcessIndClField(&FN, &FV);
+                  SG_errorHandler(&ctxA | "." | &FN);
+               End-If;
+            End-For;
+         End-If;
+      End-For;
+
+      rem ***** End: Get/Set Component Interface Properties *****;
+
+      /* delivered: stop if the CI still has an error pending */
+      SG_errorHandler(&ctx);
+      If %Session.ErrorPending And
+            &SG_VERR = 0 Then
+         SG_LogLine("E", &ctx, "Errors occurred while setting properties of the VNDR_ID component interface");
+      End-If;
+
+      rem ***** Execute Save (SG specific: only when no error was found) *****;
+      If &SG_VERR = 0 Then
+         If Not &oVndrId.Save() Then
+            SG_errorHandler(&ctx);
+            If &SG_VERR = 0 Then
+               SG_LogLine("E", &ctx, "CI Save failed");
+            End-If;
+         Else
+            SG_errorHandler(&ctx);
+         End-If;
+      End-If;
+
+   catch Exception &ex
+      SG_LogLine("E", &ctx, &ex.ToString());
+   end-try;
+
+   REM ** close the component interface **;
+   If &oVndrId <> Null Then
+      &oVndrId.Cancel();
+   End-If;
+
+   If &SG_VERR = 0 Then
+      If &SG_VNEW Then
+         SG_LogLine("I", &ctx, "Supplier added");
+      Else
+         SG_LogLine("I", &ctx, "Supplier updated");
+      End-If;
+      Return True;
+   End-If;
+   SG_LogLine("I", &ctx, "Supplier NOT saved, errors: " | &SG_VERR);
+   Return False;
+End-Function;
+
+#######################################################################
+ END OF PART 1
+#######################################################################
+
+
+
+#######################################################################
+ PART 2 OF 2:  AE step PeopleCode (replace the whole action)
+ Copy everything from the next line down to the "END OF PART 2" line.
+#######################################################################
+
+/*=====================================================================
+  SG supplier inbound load, AE step.
+  1. read the file (must exist, not empty)
+  2. stage it in SG_IMP_VNDR_STG
+  3. check the XML: well formed, root SG_CORE_VND, one supplier
+  4. load into message SG_CORE_VND and call SG_vendor_intfc
+  5. result: LOAD_STATUS DONE / ERR, full log in DESCRLONG
+=====================================================================*/
+
+import SG_UTILITIES:*;
+
+Declare Function SG_vendor_intfc PeopleCode SG_CORE_WRK.VENDOR_ID FieldFormula;
+
+Global string &SG_FULLLOG;
+
+Local string &filePath, &fileName, &sourceFile, &fileContent, &logMessage, &status;
+Local Record &stgRec;
+Local File &dataFile;
+Local Message &msg;
+Local XmlDoc &xmlDoc;
+Local array of XmlNode &vendorNodes;
+Local boolean &staged, &loaded;
+
+&staged = False;
+&SG_FULLLOG = "";
+&InboundFileProcessing = create SG_UTILITIES:InboundFileProcessing();
+
+try
+   /* 1. read the file */
+   &filePath = &InboundFileProcessing.getInputFilePath(SG_FILE_IMP_AET.FTPID.Value);
+   &fileName = SG_FILE_IMP_AET.FILENAME.Value;
+   &sourceFile = &filePath | &fileName;
+   MessageBox(0, "", 0, 0, "Reading file " | &sourceFile);
+
+   If Not (FileExists(&sourceFile, %FilePath_Absolute) And
+         CreateJavaObject("java.io.File", &sourceFile).length() > 0) Then
+      throw CreateException(0, 0, "File not found or empty");
+   End-If;
+   /* encoding: change to "UTF8" once agreed with the sender */
+   &dataFile = GetFile(&sourceFile, "R", "ISO-8859-1", %FilePath_Absolute);
+   If Not &dataFile.IsOpen Then
+      throw CreateException(0, 0, "Cannot open file");
+   End-If;
+   &fileContent = &dataFile.GetString();
+   &dataFile.Close();
+
+   /* 2. stage the file */
+   &stgRec = CreateRecord(Record.SG_IMP_VNDR_STG);
+   &stgRec.PROCESS_INSTANCE.Value = SG_FILE_IMP_AET.PROCESS_INSTANCE.Value;
+   &stgRec.FTPID.Value = SG_FILE_IMP_AET.FTPID.Value;
+   &stgRec.FILENAME.Value = &fileName;
+   &stgRec.RULE_ID.Value = SG_FILE_IMP_AET.RULE_ID.Value;
+   &stgRec.LOAD_STATUS.Value = "NEW";
+   &stgRec.DTTM_STAMP.Value = %Datetime;
+   &stgRec.FILEDATA.Value = &fileContent;
+   &stgRec.Insert();
+   &staged = True;
+
+   /* 3. SG specific: XML must be well formed, with root SG_CORE_VND
+      and exactly one supplier */
+   &xmlDoc = CreateXmlDoc("");
+   If Not &xmlDoc.ParseXmlString(&fileContent) Then
+      throw CreateException(0, 0, "File is not valid XML");
+   End-If;
+   If &xmlDoc.DocumentElement.NodeName <> "SG_CORE_VND" Then
+      throw CreateException(0, 0, "Root tag must be SG_CORE_VND, found " | &xmlDoc.DocumentElement.NodeName);
+   End-If;
+   &vendorNodes = &xmlDoc.DocumentElement.FindNodes("MsgData/Transaction/VENDOR");
+   If &vendorNodes.Len <> 1 Then
+      throw CreateException(0, 0, "File must contain exactly one supplier, found " | &vendorNodes.Len);
+   End-If;
+
+   /* 4. load into the message (in memory, no Integration Broker) */
+   &msg = CreateMessage(Message.SG_CORE_VND);
+   &msg.LoadXMLString(&fileContent);
+   &loaded = SG_vendor_intfc(&msg);
+
+   /* 5. result into staging */
+   If &loaded Then
+      &status = "DONE";
+   Else
+      &status = "ERR";
+   End-If;
+   &stgRec.LOAD_STATUS.Value = &status;
+   &stgRec.DESCRLONG.Value = &SG_FULLLOG;
+   &stgRec.DTTM_STAMP.Value = %Datetime;
+   &stgRec.Update();
+
+   &logMessage = &fileName | ": " | &status;
+   If &loaded Then
+      &InboundFileProcessing.fileDone(SG_FILE_IMP_AET.PROCESS_INSTANCE.Value, SG_FILE_IMP_AET.FTPID.Value, &fileName, &logMessage);
+   Else
+      &InboundFileProcessing.fileError(SG_FILE_IMP_AET.PROCESS_INSTANCE.Value, SG_FILE_IMP_AET.FTPID.Value, &fileName, &logMessage);
+   End-If;
+
+catch Exception &exMain
+   /* file level error: missing, empty, not valid XML, wrong structure */
+   &logMessage = "E FILE " | &fileName | " | " | &exMain.ToString();
+   MessageBox(0, "", 0, 0, Substring(&logMessage, 1, 250));
+   If &staged Then
+      &stgRec.LOAD_STATUS.Value = "ERR";
+      &stgRec.DESCRLONG.Value = &SG_FULLLOG | &logMessage;
+      &stgRec.DTTM_STAMP.Value = %Datetime;
+      &stgRec.Update();
+   End-If;
+   &InboundFileProcessing.fileError(SG_FILE_IMP_AET.PROCESS_INSTANCE.Value, SG_FILE_IMP_AET.FTPID.Value, &fileName, &logMessage);
+end-try;
+
+#######################################################################
+ END OF PART 2
+#######################################################################
